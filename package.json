@@ -1,0 +1,41 @@
+{
+  "name": "jianying-blueprint-kit",
+  "version": "0.2.0",
+  "type": "module",
+  "description": "JianYing Pro 12 automation kernel + thin CLI: guarded lyra-cli blueprint templates (BlueprintKit) and native bridge Studio edit/export pipeline (NativeBridgeClient).",
+  "main": "src/index.mjs",
+  "bin": {
+    "jianying-blueprint-kit": "src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/blueprint-kit.test.mjs"
+  },
+  "engines": {
+    "node": ">=18.17.0"
+  },
+  "exports": {
+    ".": "./src/index.mjs",
+    "./blueprint-kit": "./src/blueprint-kit.mjs",
+    "./native-bridge": "./src/native-bridge.mjs"
+  },
+  "files": [
+    "src",
+    "test",
+    "examples",
+    "LICENSE",
+    "SKILL.md",
+    "AGENTS.md",
+    "README.md"
+  ],
+  "keywords": [
+    "jianying",
+    "capcut",
+    "lyra",
+    "blueprint",
+    "automation",
+    "agent",
+    "native-bridge",
+    "video-export"
+  ],
+  "license": "MIT"
+}
