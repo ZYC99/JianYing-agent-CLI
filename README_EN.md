@@ -14,7 +14,8 @@
   <img src="https://img.shields.io/badge/platform-macOS-lightgrey.svg?style=flat-square&logo=apple&logoColor=white" alt="Platform: macOS">
   <img src="https://img.shields.io/badge/JianYing%20Pro-12.0.0%20tested-blue.svg?style=flat-square" alt="JianYing Pro 12.0.0 tested">
   <img src="https://img.shields.io/badge/dependencies-0-brightgreen.svg?style=flat-square" alt="Zero dependencies">
-  <img src="https://img.shields.io/badge/tests-26%20passing-success.svg?style=flat-square" alt="26 tests passing">
+  <img src="https://img.shields.io/badge/tests-43%20passing-success.svg?style=flat-square" alt="43 tests passing">
+  <img src="https://img.shields.io/badge/MCP-stdio%20server-purple.svg?style=flat-square" alt="MCP stdio server">
 </p>
 
 <p align="center">
@@ -40,6 +41,8 @@ The project splits automated editing into two clearly separated layers:
 - **Blueprint validation and template guardrails (`BlueprintKit`)**: inside a host shell authorized for `lyra-cli`, provides protocol validation, main-track seeding for drafts with no tracks, absolute-layout text and transparent PNG overlay templates, and consistently asserts results by `err_code` + readback.
 
 Every command outputs JSON, and every error is a `BlueprintKitError` with a `code`, so agents can determine status reliably without relying on fragile exit codes or log parsing.
+
+It also ships a zero-dependency standard **MCP stdio Server** (`jianying-mcp`, `src/mcp.mjs`) for Cursor, Claude Desktop and other Model Context Protocol clients. It exposes only the real-draft `NativeBridgeClient` tools.
 
 ## Architecture
 
@@ -70,6 +73,7 @@ flowchart TB
 | `NativeBridgeClient`<br>`src/native-bridge.mjs` | Real draft creation and opening, submitting and polling Studio edit tasks, preview duration checks, MP4 export | Does not call `lyra-cli`; no blueprint XML / template validation |
 | `BlueprintKit` + `LocalLyraExecutor`<br>`src/blueprint-kit.mjs` | Blueprint validation, main-track seeding for drafts with no tracks, `err_code` + readback assertions, `-100707` fallback, absolute-layout text template, transparent PNG overlays, per-`--ref` workspace isolation | Does **not write** to the JianYing app draft directory (only lands in `.agent/w/<ref>` shadow storage) and cannot serve on its own as the final write before export |
 | `src/cli.mjs` | Thin wrapper: parses `--key value` arguments, calls kernel methods, outputs JSON (on failure returns `{ok:false, code, message}` and exits non-zero) | No business logic, retries, or state machine |
+| `src/mcp.mjs`<br>`jianying-mcp` | Thin MCP wrapper (stdio JSON-RPC 2.0): exposes only 5 real-draft `NativeBridgeClient` tools; stdout carries only valid JSON-RPC messages; validation/execution failures return `isError: true` | No business logic, no changes to `NativeBridgeClient` core; **does not expose** shadow-only BlueprintKit / `lyra-cli` tools |
 
 > **Key finding**: content written through `lyra-cli` in a Hub-authorized shell stays only in shadow storage, which the JianYing UI cannot read; exporting directly fails with `409 window_not_ready` or "timeline is empty". Edits that can actually be exported must be written through the **Studio editing agent** (`NativeBridgeClient.submitEditTask`, `channel: "studio"`).
 
@@ -83,6 +87,7 @@ flowchart TB
 - **Reliable text and title styling**: the default `addText` uses an absolute-layout template (`layout="absolute" x=0 y=0.32 …`) to avoid `-100707`; for complex styled titles, **transparent PNG overlays** are recommended as the most reliable verified approach (see `examples/make_title_overlay.py`).
 - **Agent-native experience**: JSON input and output throughout, structured error codes, and bundled [`SKILL.md`](SKILL.md) and [`AGENTS.md`](AGENTS.md) for plugging straight into other AI workflows.
 - **Zero third-party dependencies**: uses only Node.js built-in modules (≥ 18.17).
+- **Standard MCP server**: `jianying-mcp` (stdio JSON-RPC 2.0, zero dependencies) exposes `jianying_create_draft`, `jianying_get_preview_state`, `jianying_edit_task`, `jianying_export`, `jianying_run_create_edit_and_export` for Cursor / Claude Desktop.
 
 ## Requirements
 
@@ -106,7 +111,7 @@ node src/cli.mjs --help
 
 # Or pack locally and install globally (dist/ is not committed to the repository)
 npm pack --pack-destination dist
-npm install -g ./dist/jianying-blueprint-kit-0.2.0.tgz
+npm install -g ./dist/jianying-blueprint-kit-0.3.0.tgz
 jianying-blueprint-kit --help
 ```
 
@@ -114,7 +119,7 @@ Importing it as a library:
 
 ```js
 import { NativeBridgeClient, BlueprintKit, LocalLyraExecutor, BlueprintKitError } from 'jianying-blueprint-kit';
-// Subpath imports are supported: 'jianying-blueprint-kit/native-bridge', 'jianying-blueprint-kit/blueprint-kit'
+// Subpath imports are supported: 'jianying-blueprint-kit/native-bridge', 'jianying-blueprint-kit/blueprint-kit', 'jianying-blueprint-kit/mcp'
 ```
 
 ### 2. Create a draft, edit, and export an MP4 in one step
@@ -278,18 +283,110 @@ const readback = await kit.readNative('local://my-draft');
 
 </details>
 
+## Using as an MCP Server (Cursor / Claude Desktop)
+
+`jianying-mcp` is a standard **MCP stdio Server** built purely on Node.js built-in modules (JSON-RPC 2.0, newline-delimited messages). It adds no third-party dependencies and does not change `NativeBridgeClient` core logic. It exposes only 5 stable real-draft tools and intentionally **does not expose** the shadow-only BlueprintKit / `lyra-cli` tools (`prepare`, `add-text`, `add-image`, etc. remain available through the CLI or Node API in an authorized shell).
+
+- Supported methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`
+- Transport: `stdin` receives JSON-RPC 2.0 requests (one per line); `stdout` outputs **only valid JSON-RPC messages**; debug logs go to `stderr` only when `JIANYING_MCP_DEBUG=1`
+- Tool errors: validation failures and `BlueprintKitError` are returned as tool results:
+  `{ "isError": true, "content": [{ "type": "text", "text": "{\"ok\":false,\"code\":\"…\",\"message\":\"…\"}" }] }`
+  The process never crashes; successful results are `content[0].text` JSON strings containing `{"ok":true,...}`
+- Runtime prerequisites: macOS + JianYing Pro running (`GET /editor/state` reports ready with `editorAgentSupport.channel === "studio"`); the MCP client can start while JianYing is closed, because the native bridge is accessed only on tool calls
+
+### 1. Install the `jianying-mcp` command
+
+```bash
+cd /absolute/path/to/JianYing-agent-CLI
+
+# Option A (recommended): install globally from the repo (installs both jianying-blueprint-kit and jianying-mcp)
+npm install -g .
+which jianying-mcp          # note the absolute path; use it as `command` below
+
+# Option B: no global install — run the repo's src/mcp.mjs with node (see the alternative JSON below)
+```
+
+> **Use absolute paths**: GUI clients such as Cursor / Claude Desktop may not inherit your terminal `PATH` or `$TMPDIR`. Use the full path printed by `which jianying-mcp` as `command`, and set `JIANYING_NATIVE_BRIDGE_DISCOVERY` explicitly to JianYing's discovery file (`$TMPDIR/infinite-canvas-native-bridge.json` by default, created while JianYing is running).
+
+### 2. Copy-paste `mcpServers` JSON
+
+After installing `jianying-mcp` globally, add this to your client configuration and replace `command` with the absolute path from `which jianying-mcp`:
+
+```json
+{
+  "mcpServers": {
+    "jianying": {
+      "command": "/absolute/path/to/jianying-mcp",
+      "args": [],
+      "env": {
+        "JIANYING_NATIVE_BRIDGE_DISCOVERY": "/absolute/path/to/infinite-canvas-native-bridge.json"
+      }
+    }
+  }
+}
+```
+
+Alternative without a global install (find `which node` for the node path):
+
+```json
+{
+  "mcpServers": {
+    "jianying": {
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/JianYing-agent-CLI/src/mcp.mjs"],
+      "env": {
+        "JIANYING_NATIVE_BRIDGE_DISCOVERY": "/absolute/path/to/infinite-canvas-native-bridge.json"
+      }
+    }
+  }
+}
+```
+
+- **`JIANYING_NATIVE_BRIDGE_DISCOVERY` is optional**: it defaults to `$TMPDIR/infinite-canvas-native-bridge.json`. If your GUI-launched MCP client cannot find the discovery file (`NATIVE_BRIDGE_UNAVAILABLE`), check the path generated by JianYing and set it explicitly. The file holds a localhost port and token — never share or commit it.
+- **Cursor**: `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (project); alternatively Settings → MCP → Add new MCP server → stdio and fill in the same command / args / env.
+- **Claude Desktop (macOS)**: edit `~/Library/Application Support/Claude/claude_desktop_config.json`, merge the `mcpServers` entry above, then fully quit and restart Claude Desktop.
+- Restart/reload the MCP client after editing config; five `jianying_*` tools should appear.
+
+### 3. Exposed tools (5)
+
+| Tool | Purpose | Required arguments | Optional arguments |
+|---|---|---|---|
+| `jianying_create_draft` | Create an empty draft (without opening it); returns `projectId` | `name` | `draftId`, `timeoutMs` |
+| `jianying_get_preview_state` | Read current editor state and `preview.durationUs` (0 = empty timeline) | — | `projectId` |
+| `jianying_edit_task` | Open the draft, submit a native Studio edit task, poll until terminal; returns `{opened, submitted, task}` | `projectId`, `prompt` | `channel` (enum only `"studio"`, default studio), `confirmSwitch`, `attachmentPaths`, `timeoutMs` (default 30 min), `pollMs` |
+| `jianying_export` | Verify `preview.durationUs > 0`, then native `start_export` and `export_status` polling; returns `{started, result}` | `projectId`, `directory` (**absolute path starting with `/`**) | `title`, `resolution` (`original`/`480P`/`720P`/`1080P`/`2K`/`4K`/`8K`), `format` (`MP4`/`MOV`, default `MP4`), `frameRate` (`23.976`/`23.98`/`24`/`25`/`29.97`/`30`/`50`/`59.94`/`60`/`120`), `outputs` (non-empty unique subset of `video`/`audio`/`gif`/`subtitle`, default `["video"]`), `timeoutMs`, `pollMs` |
+| `jianying_run_create_edit_and_export` | One-stop: create → open → Studio edit → poll → verify `durationUs > 0` → export MP4 → poll completion; returns `{created, projectId, opened, submitted, task, preview, export, elapsedMs}` | `name`, `prompt`, `directory` (absolute) | `draftId`, `channel` (only `studio`), `confirmSwitch`, `attachmentPaths`, `title`, `resolution`, `format`, `frameRate`, `outputs`, `editTimeoutMs`, `exportTimeoutMs`, `pollMs` |
+
+Every tool's `inputSchema` has bilingual descriptions, `required`, enum values, absolute-path `pattern: "^/"`, and `additionalProperties: false`. The server validates arguments independently of client-side schema validation and returns `code: "INVALID_ARGUMENTS"` on failure. Common business codes include `EMPTY_TIMELINE`, `PROJECT_NOT_OPEN`, `EDIT_TASK_FAILED`, `EDIT_TASK_TIMEOUT`, `DRAFT_CREATE_FAILED`, `DRAFT_OPEN_TIMEOUT`, `EXPORT_TIMEOUT`, `EXPORT_FILE_INVALID`.
+
+Example prompt to an MCP client:
+
+> Use `jianying_run_create_edit_and_export` to create a draft named "AI Export", add `/abs/main.mp4` to the main track, overlay `/abs/title.png` (transparent PNG title) on a second track for 0–3000ms, and export to `/abs/out` at 480P, MP4, 30fps.
+
+### 4. Self-check without a client
+
+```bash
+# Start the server and send initialize + initialized notification + tools/list; every stdout line must be valid JSON-RPC
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"cli-check","version":"1.0"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jianying-mcp
+```
+
 ## Integrating with Other AI Agents
 
-- Read [`SKILL.md`](SKILL.md) (full operating manual, error codes, and verified pitfalls) and [`AGENTS.md`](AGENTS.md) (entry instructions).
-- `npm pack --pack-destination dist` generates a `.tgz` package for quick installation in other AI environments.
+- **MCP-capable clients (Cursor / Claude Desktop, etc.)**: configure `jianying-mcp` as described in "Using as an MCP Server" above to expose the 5 native-draft tools in conversation.
+- **CLI / code agents**: read [`SKILL.md`](SKILL.md) (full operating manual, error codes, and verified pitfalls) and [`AGENTS.md`](AGENTS.md) (entry instructions).
+- `npm pack --pack-destination dist` generates a `.tgz` package for quick installation in other AI environments (current version `0.3.0`).
 
 ## Tests
 
 ```bash
-npm test   # node --test test/blueprint-kit.test.mjs (all 26 tests pass)
+npm test   # node --test test/blueprint-kit.test.mjs test/mcp.test.mjs (all 43 tests pass)
 ```
 
-The tests use `FakeExecutor` to simulate `lyra-cli` response envelopes (covering cases such as exit codes disagreeing with `err_code` and unreliable `actual_state_persisted`) and a fake fetch to simulate native-bridge HTTP, so they run without launching JianYing.
+- `test/blueprint-kit.test.mjs` (26 tests): `FakeExecutor` simulates `lyra-cli` envelopes (exit code vs `err_code`, untrustworthy `actual_state_persisted`, etc.) and fake fetch simulates native-bridge HTTP, covering `createDraft`, `openDraft`, `submitEditTask`, `waitForEditTask`, `getPreviewState`, `startExport`, `runEditAndExport`, `runCreateEditAndExport`, and empty-timeline interception.
+- `test/mcp.test.mjs` (17 tests): MCP handler protocol tests (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, validation failures, `BlueprintKitError` → `isError: true`, JSON-RPC errors and batches) plus in-memory `runStdioServer` and real child-process stdio round-trip tests (every stdout line is valid JSON-RPC 2.0, clean exit on EOF, no crash). No JianYing instance is needed.
 
 ## Project Structure
 
@@ -298,9 +395,11 @@ assets/hero-banner.jpg         Banner image at the top of the repository
 src/native-bridge.mjs          Native-bridge kernel: draft creation, Studio edit tasks, preview checks, export
 src/blueprint-kit.mjs          Blueprint state machine, XML / Selection fragment construction, guardrails
 src/index.mjs                  Unified package entry point
-src/cli.mjs                    Thin CLI wrapper
+src/cli.mjs                    Thin CLI wrapper (jianying-blueprint-kit)
+src/mcp.mjs                    Standard MCP stdio server (jianying-mcp; zero-dependency JSON-RPC 2.0; 5 NativeBridgeClient tools)
 src/errors.mjs                 BlueprintKitError definition
-test/blueprint-kit.test.mjs    26 unit tests
+test/blueprint-kit.test.mjs    26 kernel unit tests (NativeBridgeClient / BlueprintKit)
+test/mcp.test.mjs              17 MCP protocol, tool, validation and stdio round-trip tests
 examples/                      Transparent PNG title overlay generator and sample
 SKILL.md / AGENTS.md           Operating manual and entry instructions for AI agents
 ```

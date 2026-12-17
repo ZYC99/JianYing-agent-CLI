@@ -14,7 +14,8 @@
   <img src="https://img.shields.io/badge/platform-macOS-lightgrey.svg?style=flat-square&logo=apple&logoColor=white" alt="Platform: macOS">
   <img src="https://img.shields.io/badge/JianYing%20Pro-12.0.0%20tested-blue.svg?style=flat-square" alt="JianYing Pro 12.0.0 tested">
   <img src="https://img.shields.io/badge/dependencies-0-brightgreen.svg?style=flat-square" alt="Zero dependencies">
-  <img src="https://img.shields.io/badge/tests-26%20passing-success.svg?style=flat-square" alt="26 tests passing">
+  <img src="https://img.shields.io/badge/tests-43%20passing-success.svg?style=flat-square" alt="43 tests passing">
+  <img src="https://img.shields.io/badge/MCP-stdio%20server-purple.svg?style=flat-square" alt="MCP stdio server">
 </p>
 
 <p align="center">
@@ -23,6 +24,7 @@
   <a href="#快速开始">快速开始</a> ·
   <a href="#cli-速查">CLI</a> ·
   <a href="#库-api">API</a> ·
+  <a href="#作为-mcp-server-接入-cursor--claude-desktop">MCP</a> ·
   <a href="#已知限制与实测边界">限制</a>
 </p>
 
@@ -40,6 +42,8 @@
 - **蓝图校验与模板护栏（`BlueprintKit`）**：在已授权 `lyra-cli` 的宿主 shell 内提供协议校验、零轨道主轨 seed、绝对布局文字与透明 PNG 贴图模板，并统一按 `err_code` + 回读断言。
 
 所有命令统一输出 JSON；所有异常统一为带 `code` 的 `BlueprintKitError`，方便 Agent 稳定判断状态，告别脆弱的退出码或日志解析。
+
+此外提供零依赖的标准 **MCP stdio Server**（`jianying-mcp`，`src/mcp.mjs`），可直接接入 Cursor、Claude Desktop 等支持 Model Context Protocol 的客户端；它只暴露面向真实草稿的 `NativeBridgeClient` 工具。
 
 ## 架构设计
 
@@ -70,6 +74,7 @@ flowchart TB
 | `NativeBridgeClient`<br>`src/native-bridge.mjs` | 真实建草稿、打开草稿、Studio 编辑任务提交与轮询、预览时长校验、导出 MP4 | 不调用 `lyra-cli`，不做蓝图 XML / 模板校验 |
 | `BlueprintKit` + `LocalLyraExecutor`<br>`src/blueprint-kit.mjs` | 蓝图校验、零轨道 seed 主轨、`err_code` + 回读断言、`-100707` 降级兜底、绝对布局文字模板、透明 PNG 贴图、按 `--ref` 隔离 workspace | **不写入**剪映 App 草稿目录（仅落 `.agent/w/<ref>` shadow 存储），不能单独用于导出前的最终落盘 |
 | `src/cli.mjs` | 薄外皮：解析 `--key value` 参数、调用内核方法、输出 JSON（失败返回 `{ok:false, code, message}` 并以非 0 退出） | 不含业务逻辑、重试或状态机 |
+| `src/mcp.mjs`<br>`jianying-mcp` | 薄 MCP 外皮（stdio JSON-RPC 2.0）：仅暴露 5 个面向真实草稿的 `NativeBridgeClient` 工具，stdout 只输出合法 JSON-RPC，参数/执行失败返回 `isError: true` | 不新增业务逻辑、不改动 `NativeBridgeClient` 核心；**不暴露**仅写 shadow 存储的 BlueprintKit / `lyra-cli` 工具 |
 
 > **关键发现**：在 Hub 授权 shell 中通过 `lyra-cli` 写入的内容仅停留在 shadow 存储，剪映 UI 无法读取，直接导出会报错 `409 window_not_ready` 或「时间线为空」。真正可导出的编辑落盘必须经由 **Studio 编辑 Agent**（`NativeBridgeClient.submitEditTask`，`channel: "studio"`）。
 
@@ -83,6 +88,7 @@ flowchart TB
 - **稳妥的文字与花字方案**：默认 `addText` 采用绝对布局模板（`layout="absolute" x=0 y=0.32 …`）避开 `-100707`；复杂花字与标题推荐使用实测最稳的**透明 PNG 贴图叠加**（附 `examples/make_title_overlay.py`）。
 - **Agent 原生体验**：全 JSON 输入输出、结构化错误码，随仓附带 [`SKILL.md`](SKILL.md) 与 [`AGENTS.md`](AGENTS.md)，开箱即接入其他 AI 工作流。
 - **零第三方依赖**：仅使用 Node.js 内置模块（≥ 18.17）。
+- **标准 MCP Server**：`jianying-mcp`（stdio JSON-RPC 2.0，零依赖）提供 `jianying_create_draft`、`jianying_get_preview_state`、`jianying_edit_task`、`jianying_export`、`jianying_run_create_edit_and_export` 五个工具，可直接接入 Cursor / Claude Desktop。
 
 ## 环境要求
 
@@ -106,7 +112,7 @@ node src/cli.mjs --help
 
 # 或本地打包并全局安装（dist/ 不随仓库提交）
 npm pack --pack-destination dist
-npm install -g ./dist/jianying-blueprint-kit-0.2.0.tgz
+npm install -g ./dist/jianying-blueprint-kit-0.3.0.tgz
 jianying-blueprint-kit --help
 ```
 
@@ -114,7 +120,7 @@ jianying-blueprint-kit --help
 
 ```js
 import { NativeBridgeClient, BlueprintKit, LocalLyraExecutor, BlueprintKitError } from 'jianying-blueprint-kit';
-// 支持子路径导入：'jianying-blueprint-kit/native-bridge'、'jianying-blueprint-kit/blueprint-kit'
+// 支持子路径导入：'jianying-blueprint-kit/native-bridge'、'jianying-blueprint-kit/blueprint-kit'、'jianying-blueprint-kit/mcp'
 ```
 
 ### 2. 一键建草稿、编辑并导出 MP4
@@ -278,18 +284,112 @@ const readback = await kit.readNative('local://my-draft');
 
 </details>
 
+## 作为 MCP Server 接入 Cursor / Claude Desktop
+
+`jianying-mcp` 是基于 Node.js 内置模块实现的标准 **MCP stdio Server**（JSON-RPC 2.0，换行分隔消息），不依赖任何第三方包，也不改动 `NativeBridgeClient` 核心逻辑。它只暴露 5 个操作真实草稿的稳定工具，**不暴露**只写 lyra shadow 存储的蓝图工具（`prepare` / `add-text` / `add-image` 等仍通过 CLI 或 Node API 在已授权 shell 中使用）。
+
+- 支持方法：`initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`
+- 传输约定：`stdin` 读取 JSON-RPC 2.0 请求（一行一条），`stdout` **只输出合法 JSON-RPC 消息**；调试日志仅在 `JIANYING_MCP_DEBUG=1` 时写入 `stderr`
+- 错误约定：参数校验失败或 `BlueprintKitError` 均作为工具结果返回：
+  `{ "isError": true, "content": [{ "type": "text", "text": "{\"ok\":false,\"code\":\"…\",\"message\":\"…\"}" }] }`
+  进程不会崩溃；正常成功返回 `content[0].text` 为 `{"ok":true,...}` 的 JSON 字符串
+- 运行前提：macOS + 剪映专业版运行中（`GET /editor/state` ready 且 `editorAgentSupport.channel === "studio"`）；MCP 客户端启动时不需要剪映已打开草稿，工具调用时才会访问原生桥
+
+### 1. 先安装 `jianying-mcp` 命令
+
+```bash
+cd /absolute/path/to/JianYing-agent-CLI
+
+# 方式 A：从仓库全局安装（推荐；会同时安装 jianying-blueprint-kit 与 jianying-mcp）
+npm install -g .
+which jianying-mcp          # 记下输出结果（绝对路径），下面是 command
+
+# 方式 B：不全局安装，直接用 node 执行仓库里的 src/mcp.mjs（见下方 args 写法）
+```
+
+> **路径必须写绝对路径**：Cursor / Claude Desktop 这类 GUI 客户端不一定会继承终端里的 `PATH` 与 `$TMPDIR`，建议把 `which jianying-mcp` 的完整路径填到 `command`，并用环境变量 `JIANYING_NATIVE_BRIDGE_DISCOVERY` 显式指定剪映的原生桥 discovery 文件（默认是 `$TMPDIR/infinite-canvas-native-bridge.json`，剪映运行时生成）。
+
+### 2. mcpServers JSON 配置（可直接复制）
+
+全局安装 `jianying-mcp` 后，在客户端配置里加入（把 `command` 换成 `which jianying-mcp` 的绝对路径）：
+
+```json
+{
+  "mcpServers": {
+    "jianying": {
+      "command": "/absolute/path/to/jianying-mcp",
+      "args": [],
+      "env": {
+        "JIANYING_NATIVE_BRIDGE_DISCOVERY": "/absolute/path/to/infinite-canvas-native-bridge.json"
+      }
+    }
+  }
+}
+```
+
+如果不想全局安装，用 Node 直接启动（`/absolute/path/to/node` 可用 `which node` 查询）：
+
+```json
+{
+  "mcpServers": {
+    "jianying": {
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/JianYing-agent-CLI/src/mcp.mjs"],
+      "env": {
+        "JIANYING_NATIVE_BRIDGE_DISCOVERY": "/absolute/path/to/infinite-canvas-native-bridge.json"
+      }
+    }
+  }
+}
+```
+
+- **`JIANYING_NATIVE_BRIDGE_DISCOVERY` 可省略**：省略时使用默认 `$TMPDIR/infinite-canvas-native-bridge.json`。若你的 MCP 客户端由 GUI 启动导致找不到 discovery 文件（`NATIVE_BRIDGE_UNAVAILABLE`），在终端里确认剪映生成的路径并把它填为绝对路径即可（文件内容含本机回环端口与 token，请勿外传或提交到仓库）。
+- **Cursor**：`~/.cursor/mcp.json`（全局）或项目内 `.cursor/mcp.json`；也可以在 Settings → MCP → Add new MCP server 选择 stdio 并填入同样的 command / args / env。
+- **Claude Desktop（macOS）**：编辑 `~/Library/Application Support/Claude/claude_desktop_config.json`，合并上面的 `mcpServers` 字段后完全退出并重启 Claude Desktop。
+- 修改配置后重启/重载 MCP 客户端；在工具列表中应能看到下面 5 个 `jianying_*` 工具。
+
+### 3. 暴露的工具（5 个）
+
+| 工具名 | 作用 | 必填参数 | 可选参数（均为对象字段） |
+|---|---|---|---|
+| `jianying_create_draft` | 新建空草稿（不开编辑器），返回 `projectId` | `name` | `draftId`、`timeoutMs` |
+| `jianying_get_preview_state` | 读取当前编辑器状态与 `preview.durationUs`（0 = 时间线为空） | — | `projectId` |
+| `jianying_edit_task` | 打开草稿 → 提交原生 Studio 编辑任务 → 轮询至完成/失败，返回 `{opened, submitted, task}` | `projectId`、`prompt` | `channel`（枚举仅 `"studio"`，默认 studio）、`confirmSwitch`、`attachmentPaths`、`timeoutMs`（默认 30 分钟）、`pollMs` |
+| `jianying_export` | 校验 `preview.durationUs > 0` 后调用原生 `start_export` 导出并轮询 `export_status`，返回 `{started, result}` | `projectId`、`directory`（**必须 `/` 开头的绝对路径**） | `title`、`resolution`（`original`/`480P`/`720P`/`1080P`/`2K`/`4K`/`8K`）、`format`（`MP4`/`MOV`，默认 `MP4`）、`frameRate`（`23.976`/`23.98`/`24`/`25`/`29.97`/`30`/`50`/`59.94`/`60`/`120`）、`outputs`（`video`/`audio`/`gif`/`subtitle` 的非空唯一子集，默认 `["video"]`）、`timeoutMs`、`pollMs` |
+| `jianying_run_create_edit_and_export` | 一站式：新建草稿 → 打开 → Studio 编辑 → 轮询 → `preview.durationUs > 0` 校验 → 导出 MP4 并轮询完成，返回 `{created, projectId, opened, submitted, task, preview, export, elapsedMs}` | `name`、`prompt`、`directory`（绝对路径） | `draftId`、`channel`（仅 `studio`）、`confirmSwitch`、`attachmentPaths`、`title`、`resolution`、`format`、`frameRate`、`outputs`、`editTimeoutMs`、`exportTimeoutMs`、`pollMs` |
+
+每个工具的 `inputSchema` 都包含完整的中英文 `description`、`required`、枚举值、绝对路径 `pattern: "^/"` 与 `additionalProperties: false`；服务端仍会独立校验参数（不依赖客户端先做 schema 校验），校验失败返回 `code: "INVALID_ARGUMENTS"`。常见业务错误码：`EMPTY_TIMELINE`、`PROJECT_NOT_OPEN`、`EDIT_TASK_FAILED`、`EDIT_TASK_TIMEOUT`、`DRAFT_CREATE_FAILED`、`DRAFT_OPEN_TIMEOUT`、`EXPORT_TIMEOUT`、`EXPORT_FILE_INVALID` 等（完整列表见「常见错误码」）。
+
+示例提示词（对 MCP 客户端说）：
+
+> 用 `jianying_run_create_edit_and_export` 新建草稿「AI成片-01」，主轨加入 `/abs/main.mp4`，副轨 0–3000ms 叠加 `/abs/title.png`（透明 PNG 标题），导出到 `/abs/out`，480P、MP4、30fps。
+
+### 4. 自检（无需客户端）
+
+```bash
+# 启动 Server，发送 initialize + initialized 通知 + tools/list，确认 stdout 每行都是合法 JSON-RPC
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"cli-check","version":"1.0"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jianying-mcp
+```
+
+> 说明：本 MCP Server 仅暴露 `NativeBridgeClient` 的真实草稿/导出能力；蓝图护栏工具（`BlueprintKit`）只写 shadow 存储，若需要通过 MCP 之外的入口使用，请参考下方「蓝图命令」章节。
+
 ## 接入其他 AI Agent
 
-- 阅读 [`SKILL.md`](SKILL.md)（完整操作手册、错误码与实测避坑）与 [`AGENTS.md`](AGENTS.md)（入口指令）。
-- 可通过 `npm pack --pack-destination dist` 生成 `.tgz` 包供其他 AI 环境快速安装。
+- **支持 MCP 的客户端（Cursor / Claude Desktop 等）**：直接按上方「作为 MCP Server 接入 Cursor / Claude Desktop」配置 `jianying-mcp`，即可在对话中调用 5 个原生草稿工具。
+- **CLI / 代码 Agent**：阅读 [`SKILL.md`](SKILL.md)（完整操作手册、错误码与实测避坑）与 [`AGENTS.md`](AGENTS.md)（入口指令）。
+- 可通过 `npm pack --pack-destination dist` 生成 `.tgz` 包供其他 AI 环境快速安装（当前版本 `0.3.0`）。
 
 ## 测试
 
 ```bash
-npm test   # node --test test/blueprint-kit.test.mjs（26 项全部通过）
+npm test   # node --test test/blueprint-kit.test.mjs test/mcp.test.mjs（43 项全部通过）
 ```
 
-使用 `FakeExecutor` 模拟 `lyra-cli` 返回信封（覆盖退出码与 `err_code` 不一致、`actual_state_persisted` 不可信等边界）及 fake fetch 模拟原生桥 HTTP，无需启动剪映即可运行。
+- `test/blueprint-kit.test.mjs`（26 项）：`FakeExecutor` 模拟 `lyra-cli` 返回信封（覆盖退出码与 `err_code` 不一致、`actual_state_persisted` 不可信等边界）；fake fetch 模拟原生桥 HTTP，覆盖 `createDraft`、`openDraft`、`submitEditTask`、`waitForEditTask`、`getPreviewState`、`startExport`、`runEditAndExport`、`runCreateEditAndExport` 与空时间线拦截。
+- `test/mcp.test.mjs`（17 项）：MCP handler 协议测试（`initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call`、参数校验失败、`BlueprintKitError` 返回 `isError: true`、JSON-RPC 错误与 batch）＋ `runStdioServer` 内存流与真实子进程 stdio 往返测试（断言 stdout 每一行都是合法 JSON-RPC 2.0 消息、EOF 正常退出、进程不崩溃）。全部测试无需启动剪映。
 
 ## 项目结构
 
@@ -298,9 +398,11 @@ assets/hero-banner.jpg         仓库顶部视觉横幅
 src/native-bridge.mjs          原生桥内核：建草稿、Studio 编辑任务、预览校验、导出
 src/blueprint-kit.mjs          蓝图状态机、XML / Selection 片段构造与护栏
 src/index.mjs                  包统一导出入口
-src/cli.mjs                    命令行薄外皮
+src/cli.mjs                    命令行薄外皮（jianying-blueprint-kit）
+src/mcp.mjs                    标准 MCP stdio Server（jianying-mcp，零依赖 JSON-RPC 2.0，5 个 NativeBridgeClient 工具）
 src/errors.mjs                 BlueprintKitError 错误定义
-test/blueprint-kit.test.mjs    26 项单元测试
+test/blueprint-kit.test.mjs    26 项内核单元测试（NativeBridgeClient / BlueprintKit）
+test/mcp.test.mjs              17 项 MCP 协议、工具、参数校验与 stdio 往返测试
 examples/                      透明 PNG 标题贴图生成器与示例
 SKILL.md / AGENTS.md           给 AI Agent 的操作手册与入口指令
 ```
