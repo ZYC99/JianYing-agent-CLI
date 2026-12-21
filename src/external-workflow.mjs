@@ -72,7 +72,7 @@ export async function resolveDraftDirectory({ projectId, draftName, draftsRoot =
 }
 
 const OPERATION_KEYS = {
-  add_video: ['type', 'path'],
+  add_video: ['type', 'path', 'materialStartMs', 'durationMs'],
   add_image: ['type', 'path', 'startMs', 'durationMs'],
   add_text: ['type', 'text', 'startMs', 'durationMs', 'size', 'color', 'bold', 'x', 'y', 'scale', 'rotation'],
 };
@@ -113,7 +113,13 @@ export function validateOperations(operations) {
     checkOperationKeys(raw, index, type);
     if (type === 'add_video') {
       checkAbsFile(raw.path, index, 'path');
-      return { type, path: resolve(raw.path) };
+      checkOptionalNumber(raw, 'materialStartMs', index, { integer: true, min: 0 });
+      checkOptionalNumber(raw, 'durationMs', index, { integer: true, min: 1 });
+      return {
+        type, path: resolve(raw.path),
+        ...(raw.materialStartMs !== undefined ? { materialStartMs: raw.materialStartMs } : {}),
+        ...(raw.durationMs !== undefined ? { durationMs: raw.durationMs } : {}),
+      };
     }
     if (type === 'add_image') {
       checkAbsFile(raw.path, index, 'path');
@@ -202,7 +208,11 @@ export async function editDraftDirect({
     for (let i = 0; i < ops.length; i++) {
       const op = ops[i];
       let result;
-      if (op.type === 'add_video') result = await runtime.addVideo({ path: op.path });
+      if (op.type === 'add_video') result = await runtime.addVideo({
+        path: op.path,
+        ...(op.materialStartMs !== undefined ? { materialStartMs: op.materialStartMs } : {}),
+        ...(op.durationMs !== undefined ? { durationMs: op.durationMs } : {}),
+      });
       else if (op.type === 'add_image') result = await runtime.addImage({ path: op.path, ...(op.startMs !== undefined ? { startMs: op.startMs } : {}), ...(op.durationMs !== undefined ? { durationMs: op.durationMs } : {}) });
       else {
         const { type: _type, ...textOptions } = op;

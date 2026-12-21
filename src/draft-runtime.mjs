@@ -9,7 +9,7 @@
 // Verified against JianYing Pro 12.0.0 (build 13700). The service protocol is
 // an internal implementation detail of the app and may change between versions.
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync,
@@ -677,35 +677,21 @@ export class DraftRuntimeClient {
     return { result, revision, committed };
   }
 
-  async addVideo({ path } = {}) {
-    const absPath = assertExistingAbsoluteFile(path, 'path');
-    const session = this._requireSession();
-    if (session.needsRefresh) await this.refreshSession();
-    const current = this._requireSession();
-    const result = await this._runEmbedded([
-      'draft', 'edit', '--ref', current.draftRef, '--add', `type=video;resource=local://${absPath}`,
-    ], { expectedRevision: current.revision });
-    if (!result.draftChanged || !result.draftSnapshot) {
-      throw fail('DRAFT_EDIT_FAILED', 'add_video did not produce a changed draftSnapshot', { result });
+  _probeMediaDurationMs(absPath) {
+    try {
+      const out = execFileSync('ffprobe', [
+        '-v', 'error', '-show_entries', 'format=duration',
+        '-of', 'default=noprint_wrappers=1:nokey=1', absPath,
+      ], { encoding: 'utf8', timeout: 15000 }).trim();
+      const sec = Number.parseFloat(out);
+      if (Number.isFinite(sec) && sec > 0) return Math.max(1, Math.floor(sec * 1000));
+    } catch {
+      // fall through
     }
-    const revision = Number.isInteger(result.revision) ? result.revision : current.revision + 1;
-    const committed = await this._writeSnapshot(result.draftSnapshot, revision);
-    current.revision = revision;
-    current.segmentCount = this._snapshotSegmentCount(result.draftSnapshot) ?? ((current.segmentCount ?? 0) + 1);
-    current.needsRefresh = true;
-    return {
-      type: 'add_video', path: absPath, revision, segmentIds: result.envelope?.result?.segment_ids ?? [],
-      committedBytes: committed.bytes, onDiskBytes: committed.onDiskBytes,
-    };
+    return null;
   }
 
-  async _ensureWorkspaceFresh() {
-    const session = this._requireSession();
-    if (session.needsRefresh) await this.refreshSession();
-    return this._requireSession();
-  }
-
-  async _importImageAsset(absPath) {
+  async _importMediaResource(absPath) {
     const session = await this._ensureWorkspaceFresh();
     await this._runEmbedded([
       'draft', 'blueprint', 'resource', '--workspace', session.workspaceDir, '--import', JSON.stringify([{ path: absPath }]),
@@ -717,7 +703,75 @@ export class DraftRuntimeClient {
     if (!Array.isArray(map)) throw fail('DRAFT_RESOURCE_IMPORT_FAILED', 'resource_map.json is not an array');
     const matches = map.filter((entry) => entry && entry.path === absPath && typeof entry.asset_id === 'string');
     if (!matches.length) throw fail('DRAFT_RESOURCE_IMPORT_FAILED', `resource import did not bind an asset for ${absPath}`, { resourceMap: map });
-    return matches[matches.length - 1].asset_id;
+    const entry = matches[matches.length - 1];
+    let durationMs = null;
+    if (Number.isFinite(entry.duration_ms) && entry.duration_ms > 0) durationMs = Math.floor(entry.duration_ms);
+    else if (Number.isFinite(entry.duration_us) && entry.duration_us > 0) durationMs = Math.floor(entry.duration_us / 1000);
+    else if (Number.isFinite(entry.duration) && entry.duration > 0) durationMs = Math.floor(entry.duration > 100000 ? entry.duration / 1000 : entry.duration);
+    return { assetRef: entry.asset_id, durationMs, entry };
+  }
+
+  async addVideo({ path, materialStartMs, durationMs } = {}) {
+    const absPath = assertExistingAbsoluteFile(path, 'path');
+    if (materialStartMs !== undefined) nonNegativeInt(materialStartMs, 'materialStartMs');
+    if (durationMs !== undefined) positiveInt(durationMs, 'durationMs');
+    const session = this._requireSession();
+    if (session.needsRefresh) await this.refreshSession();
+    const current = this._requireSession();
+
+    // Empty draft: seed the initial <main> track via `draft edit --add`.
+    if ((current.segmentCount ?? 0) === 0) {
+      const result = await this._runEmbedded([
+        'draft', 'edit', '--ref', current.draftRef, '--add', `type=video;resource=local://${absPath}`,
+      ], { expectedRevision: current.revision });
+      if (!result.draftChanged || !result.draftSnapshot) {
+        throw fail('DRAFT_EDIT_FAILED', 'add_video did not produce a changed draftSnapshot', { result });
+      }
+      const revision = Number.isInteger(result.revision) ? result.revision : current.revision + 1;
+      const committed = await this._writeSnapshot(result.draftSnapshot, revision);
+      current.revision = revision;
+      current.segmentCount = this._snapshotSegmentCount(result.draftSnapshot) ?? ((current.segmentCount ?? 0) + 1);
+      current.needsRefresh = true;
+      return {
+        type: 'add_video', path: absPath, revision, segmentIds: result.envelope?.result?.segment_ids ?? [],
+        committedBytes: committed.bytes, onDiskBytes: committed.onDiskBytes,
+      };
+    }
+
+    // Non-empty draft: append sequentially to <main> via blueprint resource + selection
+    // (calling `draft edit --add` a second time places clips at t=0 on <multi> instead of <main>).
+    const imported = await this._importMediaResource(absPath);
+    const startMs = materialStartMs ?? 0;
+    const resolvedDurationMs = durationMs ?? imported.durationMs ?? this._probeMediaDurationMs(absPath);
+    if (!Number.isInteger(resolvedDurationMs) || resolvedDurationMs < 1) {
+      throw fail('DRAFT_EDIT_FAILED', `cannot determine video durationMs for ${absPath}; pass durationMs explicitly or install ffprobe`);
+    }
+    const id = `ext-video-${randomUUID().slice(0, 8)}`;
+    const fragment = `<video id="${id}" ref="${imported.assetRef}"><time material_start="${startMs}" duration="${resolvedDurationMs}" speed="1"/></video>`;
+    await this._stageSelection(`draft.select("main").appendXml(\`${fragment}\`);`);
+    const applied = await this._applyStagedEdit();
+    const xml = this.readXml();
+    const refVerified = new RegExp(`<video\\b[^>]*\\bref="${imported.assetRef.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`).test(xml);
+    if (!refVerified) {
+      throw fail('DRAFT_READBACK_MISMATCH', `applyBlueprintTarget succeeded but video ref ${imported.assetRef} is missing from readback XML`, { xml, assetRef: imported.assetRef });
+    }
+    return {
+      type: 'add_video', path: absPath, assetRef: imported.assetRef,
+      materialStartMs: startMs, durationMs: resolvedDurationMs,
+      revision: current.revision, refVerified,
+      committedBytes: applied.committed.bytes, onDiskBytes: applied.committed.onDiskBytes,
+    };
+  }
+
+  async _ensureWorkspaceFresh() {
+    const session = this._requireSession();
+    if (session.needsRefresh) await this.refreshSession();
+    return this._requireSession();
+  }
+
+  async _importImageAsset(absPath) {
+    const { assetRef } = await this._importMediaResource(absPath);
+    return assetRef;
   }
 
   async _stageSelection(expression) {

@@ -48,10 +48,12 @@ const OPERATION_SCHEMA = {
   oneOf: [
     {
       type: 'object',
-      description: '添加完整视频到主轨。 / Append a full source video to the main track.',
+      description: '追加视频到主轨（首段自动建主轨，后续段按顺序追加到 <main> 末尾；可选 materialStartMs/durationMs）。 / Append a video to the main track sequentially (optional materialStartMs/durationMs).',
       properties: {
         type: { type: 'string', const: 'add_video', description: '操作类型：add_video。 / Operation type: add_video.' },
         path: ABS_FILE_SCHEMA,
+        materialStartMs: s('可选：素材入点毫秒（默认 0）。 / Optional source material start offset in milliseconds (default 0).', { type: 'integer', minimum: 0 }),
+        durationMs: DURATION_MS_SCHEMA,
       },
       required: ['type', 'path'],
       additionalProperties: false,
