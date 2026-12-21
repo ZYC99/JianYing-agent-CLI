@@ -1,13 +1,21 @@
 #!/usr/bin/env node
-// CLI for jianying-blueprint-kit.
-// NOTE: `prepare`/`add-text`/`status` invoke `lyra-cli`, which only works inside
-// a host-authorized environment (the same shell environment where the local
-// product-agent-host would launch the lyra proxy). `export` talks to the native
-// bridge directly and works from any local shell.
+// Thin CLI for jianying-blueprint-kit (JSON output only).
+// - export / create-draft / edit-task / run-export / run-create-export use the
+//   native bridge + our direct DraftRuntimeClient (videoeditor-service); they
+//   never invoke JianYing's built-in Studio Agent (/editor/task).
+// - prepare/add-text/import-asset/add-image/status are auxiliary BlueprintKit
+//   commands; they require a lyra-cli-authorized host shell and only write the
+//   lyra shadow workspace (not the real App draft).
 
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { BlueprintKit, LocalLyraExecutor } from './blueprint-kit.mjs';
 import { NativeBridgeClient } from './native-bridge.mjs';
+import {
+  runDirectEditTask,
+  runDirectEditAndExport,
+  runDirectCreateEditAndExport,
+} from './external-workflow.mjs';
 
 function parseArgs(argv) {
   const out = { _: [] };
@@ -36,7 +44,6 @@ function makeKit(args) {
   });
 }
 
-
 function makeBridge(args) {
   return new NativeBridgeClient({ discoveryPath: args.discovery });
 }
@@ -47,13 +54,39 @@ function listArg(value) {
 }
 
 function bridgeExportOptions(args) {
-  return {
+  const options = {
     title: args.title,
     directory: args.directory ? resolve(String(args.directory)) : undefined,
     resolution: args.resolution,
     format: args.format,
     frameRate: args['frame-rate'] !== undefined ? Number(args['frame-rate']) : undefined,
     outputs: listArg(args.outputs),
+  };
+  for (const key of Object.keys(options)) if (options[key] === undefined) delete options[key];
+  return options;
+}
+
+function readOperationsArg(args) {
+  let raw;
+  if (args.operations !== undefined) raw = String(args.operations);
+  else if (args['ops-file'] !== undefined) raw = readFileSync(resolve(String(args['ops-file'])), 'utf8');
+  else throw new Error('--operations <json> (or --ops-file <path>) is required; this CLI does not prompt the built-in Studio Agent');
+  try {
+    return JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`invalid operations JSON: ${error.message}`);
+  }
+}
+
+function commonEditArgs(args) {
+  const runtimeOptions = {};
+  if (args['app-path'] !== undefined) runtimeOptions.appPath = resolve(String(args['app-path']));
+  if (args['workspace-root'] !== undefined) runtimeOptions.workspaceRoot = resolve(String(args['workspace-root']));
+  if (args.endpoint !== undefined) runtimeOptions.endpoint = String(args.endpoint);
+  return {
+    workspaceDir: args['workspace-dir'] !== undefined ? resolve(String(args['workspace-dir'])) : undefined,
+    draftsRoot: args['drafts-root'] !== undefined ? resolve(String(args['drafts-root'])) : undefined,
+    runtimeOptions,
   };
 }
 
@@ -64,19 +97,24 @@ async function main() {
     console.log([
       'Usage: jianying-blueprint-kit <command> [options]',
       '',
-      'Commands:',
-      '  prepare    --ref <local://...> [--workspaces <dir>] [--seed-video <mp4>]',
-      '  add-text   --ref <local://...> --text <text> [--start-ms 0] [--duration-ms 3000] [--size 12] [--color #FFFFFF] [--bold true] [--x 0] [--y 0.32] [--scale 1] [--rotation 0] [--seed-video <mp4>]',
-      '  import-asset --ref <local://...> --path <file accessible to the authorized shell>',
-      '  add-image  --ref <local://...> --asset-ref <bound ref like image1> [--start-ms 0] [--duration-ms 3000] [--x 0] [--y 0] [--scale 1]',
-      '  status     --ref <local://...>',
-      '  export     --project-id <id> --directory <abs dir> [--title t] [--resolution 1080P] [--format MP4] [--frame-rate 30] [--outputs video] [--request-id id] [--no-wait]',
-      '  edit-task  --project-id <id> --prompt <text> [--channel studio] [--confirm-switch] [--attachments a,b] [--poll-ms 3000] [--timeout-ms 1800000]',
-      '  run-export --project-id <id> --prompt <text> --directory <abs dir> [--title t] [--resolution 1080P] [--format MP4] [--frame-rate 30] [--outputs video] [--channel studio] [--confirm-switch] [--edit-timeout-ms 1800000] [--export-timeout-ms 600000] [--poll-ms 2000] [--discovery <path>]',
-      '  create-draft --name <name> [--draft-id <id>]',
-      '  run-create-export --name <name> --prompt <text> --directory <abs dir> [--title t] [--resolution 1080P] [--format MP4] [--frame-rate 30] [--outputs video] [--channel studio] [--confirm-switch] [--edit-timeout-ms 1800000] [--export-timeout-ms 600000] [--poll-ms 2000] [--discovery <path>]',
+      'Direct external-agent commands (native bridge + direct native draft runtime; NO built-in Studio Agent / credits):',
+      '  create-draft        --name <name> [--draft-id <id>] [--discovery <path>]',
+      '  edit-task           --project-id <id> (--operations <json> | --ops-file <path>) [--no-open] [--draft-dir <abs>] [--workspace-dir <abs>] [--drafts-root <abs>]',
+      '  export              --project-id <id> --directory <abs dir> [--title t] [--resolution 480P] [--format MP4] [--frame-rate 30] [--outputs video] [--request-id id] [--no-wait]',
+      '  run-export          --project-id <id> (--operations <json> | --ops-file <path>) --directory <abs dir> [--title t] [--resolution 480P] [--format MP4] [--frame-rate 30] [--outputs video]',
+      '  run-create-export   --name <name> (--operations <json> | --ops-file <path>) --directory <abs dir> [--title t] [--resolution 480P] [--format MP4] [--frame-rate 30] [--outputs video]',
       '',
-      'All commands print JSON. prepare/add-text/import-asset/add-image/status require a lyra-cli-authorized shell; export/edit-task/run-export/create-draft/run-create-export use the native bridge.',
+      '  Operations JSON: [{"type":"add_video","path":"/abs/main.mp4"},{"type":"add_image","path":"/abs/title.png"},{"type":"add_text","text":"标题","startMs":0,"durationMs":3000}]',
+      '  Direct editing requires the target draft to be closed in the editor; the workflow opens it afterwards for preview/export.',
+      '',
+      'Auxiliary blueprint commands (require a lyra-cli-authorized host shell; write lyra shadow workspace only):',
+      '  prepare     --ref <local://...> [--workspaces <dir>] [--seed-video <mp4>]',
+      '  add-text    --ref <local://...> --text <text> [--start-ms 0] [--duration-ms 3000] [--size 12] [--color #FFFFFF] [--bold true] [--x 0] [--y 0.32] [--scale 1] [--rotation 0]',
+      '  import-asset --ref <local://...> --path <file accessible to the authorized shell>',
+      '  add-image   --ref <local://...> --asset-ref <bound ref like image1> [--start-ms 0] [--duration-ms 3000]',
+      '  status      --ref <local://...>',
+      '',
+      'All commands print JSON; failures print {ok:false,code,message} to stderr and exit non-zero.',
     ].join('\n'));
     return;
   }
@@ -128,89 +166,55 @@ async function main() {
     const kit = makeKit(args);
     out = await kit.readNative();
     out.workspaceDir = kit.workspaceDir;
+  } else if (command === 'create-draft') {
+    if (!args.name) throw new Error('--name is required');
+    const client = makeBridge(args);
+    out = await client.createDraft({ name: String(args.name), draftId: args['draft-id'] });
   } else if (command === 'export') {
     if (!args['project-id']) throw new Error('--project-id is required');
     if (!args.directory) throw new Error('--directory is required');
-    const client = new NativeBridgeClient({ discoveryPath: args.discovery });
-    const outputs = args.outputs ? String(args.outputs).split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+    const client = makeBridge(args);
     out = await client.startExport({
       projectId: String(args['project-id']),
       requestId: args['request-id'],
-      title: args.title,
-      directory: resolve(String(args.directory)),
-      resolution: args.resolution,
-      format: args.format,
-      frameRate: args['frame-rate'] !== undefined ? Number(args['frame-rate']) : undefined,
-      outputs,
+      ...bridgeExportOptions(args),
       wait: args.wait !== false,
       allowEmptyTimeline: args['allow-empty-timeline'] === true,
     });
   } else if (command === 'edit-task') {
     if (!args['project-id']) throw new Error('--project-id is required');
-    if (!args.prompt) throw new Error('--prompt is required');
-    const client = makeBridge(args);
-    const projectId = String(args['project-id']);
-    const opened = await client.openDraft({ projectId, confirmSwitch: args['confirm-switch'] === true });
-    const submitted = await client.submitEditTask({
-      projectId,
-      prompt: String(args.prompt),
-      channel: args.channel !== undefined ? String(args.channel) : 'studio',
-      requestId: args['request-id'],
-      agentSessionId: args['agent-session-id'],
-      contextVersion: args['context-version'],
-      attachmentPaths: listArg(args.attachments),
-      timeoutMs: args['submit-timeout-ms'] !== undefined ? Number(args['submit-timeout-ms']) : undefined,
-    });
-    const task = await client.waitForEditTask({
-      taskId: submitted.taskId,
-      timeoutMs: args['timeout-ms'] !== undefined ? Number(args['timeout-ms']) : undefined,
-      pollMs: args['poll-ms'] !== undefined ? Number(args['poll-ms']) : undefined,
-    });
-    out = { opened, submitted, task };
-  } else if (command === 'create-draft') {
-    if (!args.name) throw new Error('--name is required');
-    const client = makeBridge(args);
-    out = await client.createDraft({ name: String(args.name), draftId: args['draft-id'] });
-  } else if (command === 'run-create-export') {
-    if (!args.name) throw new Error('--name is required');
-    if (!args.prompt) throw new Error('--prompt is required');
-    if (!args.directory) throw new Error('--directory is required');
-    const client = makeBridge(args);
-    out = await client.runCreateEditAndExport({
-      name: String(args.name),
-      draftId: args['draft-id'],
-      prompt: String(args.prompt),
-      channel: args.channel !== undefined ? String(args.channel) : 'studio',
-      confirmSwitch: args['confirm-switch'] === true,
-      attachmentPaths: listArg(args.attachments),
-      editRequestId: args['edit-request-id'],
-      editTimeoutMs: args['edit-timeout-ms'] !== undefined ? Number(args['edit-timeout-ms']) : undefined,
-      editPollMs: args['poll-ms'] !== undefined ? Number(args['poll-ms']) : undefined,
-      openTimeoutMs: args['open-timeout-ms'] !== undefined ? Number(args['open-timeout-ms']) : undefined,
-      exportOptions: bridgeExportOptions(args),
-      exportRequestId: args['export-request-id'],
-      exportTimeoutMs: args['export-timeout-ms'] !== undefined ? Number(args['export-timeout-ms']) : undefined,
-      exportPollMs: args['export-poll-ms'] !== undefined ? Number(args['export-poll-ms']) : args['poll-ms'] !== undefined ? Number(args['poll-ms']) : undefined,
+    const operations = readOperationsArg(args);
+    out = await runDirectEditTask({
+      projectId: String(args['project-id']),
+      operations,
+      ...(args['draft-dir'] !== undefined ? { draftDir: resolve(String(args['draft-dir'])) } : {}),
+      ...commonEditArgs(args),
+      openAfter: args.open !== false,
+      bridge: makeBridge(args),
     });
   } else if (command === 'run-export') {
     if (!args['project-id']) throw new Error('--project-id is required');
-    if (!args.prompt) throw new Error('--prompt is required');
     if (!args.directory) throw new Error('--directory is required');
-    const client = makeBridge(args);
-    out = await client.runEditAndExport({
+    const operations = readOperationsArg(args);
+    out = await runDirectEditAndExport({
       projectId: String(args['project-id']),
-      prompt: String(args.prompt),
-      channel: args.channel !== undefined ? String(args.channel) : 'studio',
-      confirmSwitch: args['confirm-switch'] === true,
-      attachmentPaths: listArg(args.attachments),
-      editRequestId: args['edit-request-id'],
-      editTimeoutMs: args['edit-timeout-ms'] !== undefined ? Number(args['edit-timeout-ms']) : undefined,
-      editPollMs: args['poll-ms'] !== undefined ? Number(args['poll-ms']) : undefined,
-      openTimeoutMs: args['open-timeout-ms'] !== undefined ? Number(args['open-timeout-ms']) : undefined,
+      operations,
+      ...(args['draft-dir'] !== undefined ? { draftDir: resolve(String(args['draft-dir'])) } : {}),
+      ...commonEditArgs(args),
       exportOptions: bridgeExportOptions(args),
-      exportRequestId: args['export-request-id'],
-      exportTimeoutMs: args['export-timeout-ms'] !== undefined ? Number(args['export-timeout-ms']) : undefined,
-      exportPollMs: args['export-poll-ms'] !== undefined ? Number(args['export-poll-ms']) : args['poll-ms'] !== undefined ? Number(args['poll-ms']) : undefined,
+      bridge: makeBridge(args),
+    });
+  } else if (command === 'run-create-export') {
+    if (!args.name) throw new Error('--name is required');
+    if (!args.directory) throw new Error('--directory is required');
+    const operations = readOperationsArg(args);
+    out = await runDirectCreateEditAndExport({
+      name: String(args.name),
+      draftId: args['draft-id'],
+      operations,
+      ...commonEditArgs(args),
+      exportOptions: bridgeExportOptions(args),
+      bridge: makeBridge(args),
     });
   } else {
     throw new Error(`Unknown command: ${command}`);

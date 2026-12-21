@@ -1,15 +1,15 @@
 {
   "name": "jianying-blueprint-kit",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
-  "description": "JianYing Pro 12 automation kernel + thin CLI + stdio MCP server: guarded lyra-cli blueprint templates (BlueprintKit) and native bridge Studio edit/export pipeline (NativeBridgeClient).",
+  "description": "JianYing Pro 12 automation kernel + thin CLI + stdio MCP server: direct external-agent draft editing via the native videoeditor-service runtime (no built-in agent/credits), guarded lyra blueprint templates, and native bridge export.",
   "main": "src/index.mjs",
   "bin": {
     "jianying-blueprint-kit": "src/cli.mjs",
     "jianying-mcp": "src/mcp.mjs"
   },
   "scripts": {
-    "test": "node --test test/blueprint-kit.test.mjs test/mcp.test.mjs"
+    "test": "node --test test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs"
   },
   "engines": {
     "node": ">=18.17.0"
@@ -18,6 +18,8 @@
     ".": "./src/index.mjs",
     "./blueprint-kit": "./src/blueprint-kit.mjs",
     "./native-bridge": "./src/native-bridge.mjs",
+    "./draft-runtime": "./src/draft-runtime.mjs",
+    "./external-workflow": "./src/external-workflow.mjs",
     "./mcp": "./src/mcp.mjs"
   },
   "files": [
@@ -27,6 +29,7 @@
     "LICENSE",
     "SKILL.md",
     "AGENTS.md",
+    "README_EN.md",
     "README.md"
   ],
   "keywords": [
@@ -40,7 +43,11 @@
     "video-export",
     "mcp",
     "model-context-protocol",
-    "stdio"
+    "stdio",
+    "videoeditor",
+    "direct-edit",
+    "external-agent",
+    "draft-runtime"
   ],
   "license": "MIT"
 }

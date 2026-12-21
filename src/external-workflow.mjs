@@ -1,0 +1,292 @@
+// High-level external-agent workflow:
+//   create/open tracking via NativeBridgeClient
+//   + direct draft edits via DraftRuntimeClient (native videoeditor-service, no built-in LLM)
+//   + open draft in JianYing + non-empty timeline check + MP4 export via NativeBridgeClient.
+//
+// The target draft must NOT be open in the editor while DraftRuntimeClient edits
+// its canonical draft_info.json. The workflow edits while closed, then switches
+// the editor to it for preview/export.
+
+import { existsSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join, resolve, sep } from 'node:path';
+import { BlueprintKitError } from './errors.mjs';
+import { NativeBridgeClient } from './native-bridge.mjs';
+import { DraftRuntimeClient } from './draft-runtime.mjs';
+
+export const DEFAULT_DRAFTS_ROOT = join(homedir(), 'Movies/JianyingPro/User Data/Projects/com.lveditor.draft');
+export const MAX_OPERATIONS = 50;
+
+function fail(code, message, extra = {}) {
+  return new BlueprintKitError(code, message, extra);
+}
+
+export function defaultDraftsRoot() {
+  return process.env.JIANYING_DRAFTS_ROOT || DEFAULT_DRAFTS_ROOT;
+}
+
+function assertDraftDirectory(draftDir) {
+  if (typeof draftDir !== 'string' || !draftDir || !isAbsolute(draftDir)) {
+    throw fail('DRAFT_DIRECTORY_INVALID', 'draftDir must be an absolute path');
+  }
+  const abs = resolve(draftDir);
+  let stat;
+  try { stat = statSync(abs); } catch { throw fail('DRAFT_NOT_FOUND', `Draft directory not found: ${abs}`); }
+  if (!stat.isDirectory()) throw fail('DRAFT_NOT_FOUND', `Draft path is not a directory: ${abs}`);
+  if (!existsSync(join(abs, 'draft_info.json'))) throw fail('DRAFT_NOT_FOUND', `draft_info.json not found in ${abs}`);
+  return abs;
+}
+
+/**
+ * Resolve a draft folder from a draft name or projectId. If draftName is given
+ * it is joined under draftsRoot; otherwise /editor/projects/query is paged to
+ * locate the project's draft_name.
+ */
+export async function resolveDraftDirectory({ projectId, draftName, draftsRoot = defaultDraftsRoot(), bridge } = {}) {
+  const root = resolve(draftsRoot);
+  if (draftName !== undefined) {
+    if (typeof draftName !== 'string' || !draftName.trim()) throw fail('DRAFT_DIRECTORY_INVALID', 'draftName must be a non-empty string');
+    const dir = resolve(root, draftName);
+    if (dir !== root && !dir.startsWith(`${root}${sep}`)) throw fail('DRAFT_DIRECTORY_INVALID', 'draftName escapes the drafts root');
+    return assertDraftDirectory(dir);
+  }
+  if (typeof projectId !== 'string' || !projectId) throw fail('INVALID_PROJECT_ID', 'projectId is required');
+  const client = bridge || new NativeBridgeClient();
+  let cursor;
+  for (let page = 0; page < 100; page++) {
+    const response = await client.listProjects({ pageSize: 50, ...(cursor ? { cursor } : {}) });
+    const projects = Array.isArray(response?.projects) ? response.projects : [];
+    const hit = projects.find((p) => p && p.project_id === projectId);
+    if (hit) {
+      if (typeof hit.draft_name !== 'string' || !hit.draft_name.trim()) {
+        throw fail('DRAFT_DIRECTORY_UNRESOLVED', `Project ${projectId} has no draft_name in /editor/projects/query response`, { project: hit });
+      }
+      const dir = resolve(root, hit.draft_name);
+      if (dir !== root && !dir.startsWith(`${root}${sep}`)) throw fail('DRAFT_DIRECTORY_INVALID', 'Resolved draft path escapes the drafts root');
+      return assertDraftDirectory(dir);
+    }
+    if (!response?.hasMore || !response?.nextCursor) break;
+    cursor = response.nextCursor;
+  }
+  throw fail('DRAFT_DIRECTORY_UNRESOLVED', `Could not resolve a draft directory for projectId ${projectId} under ${root}. Pass draftDir explicitly if the project is stored elsewhere.`, { projectId, draftsRoot: root });
+}
+
+const OPERATION_KEYS = {
+  add_video: ['type', 'path'],
+  add_image: ['type', 'path', 'startMs', 'durationMs'],
+  add_text: ['type', 'text', 'startMs', 'durationMs', 'size', 'color', 'bold', 'x', 'y', 'scale', 'rotation'],
+};
+
+function checkOperationKeys(op, index, type) {
+  const allowed = OPERATION_KEYS[type];
+  const unknown = Object.keys(op).filter((k) => !allowed.includes(k));
+  if (unknown.length) throw fail('INVALID_OPERATIONS', `operations[${index}] (${type}) has unknown field(s): ${unknown.join(', ')}`);
+}
+
+function checkAbsFile(value, index, field) {
+  if (typeof value !== 'string' || !value.trim() || !isAbsolute(value)) {
+    throw fail('INVALID_OPERATIONS', `operations[${index}].${field} must be an absolute path to an existing file`);
+  }
+  let stat;
+  try { stat = statSync(value); } catch { throw fail('INVALID_OPERATIONS', `operations[${index}].${field} does not exist: ${value}`); }
+  if (!stat.isFile()) throw fail('INVALID_OPERATIONS', `operations[${index}].${field} is not a file: ${value}`);
+}
+
+function checkOptionalNumber(op, field, index, { integer = false, min = -Infinity } = {}) {
+  if (op[field] === undefined) return;
+  const v = op[field];
+  if (typeof v !== 'number' || !Number.isFinite(v) || (integer && !Number.isInteger(v)) || v < min) {
+    throw fail('INVALID_OPERATIONS', `operations[${index}].${field} must be a ${integer ? 'integer' : 'number'} >= ${min}`);
+  }
+}
+
+/** Validate and normalize the structured edit operation list. */
+export function validateOperations(operations) {
+  if (!Array.isArray(operations) || operations.length === 0) throw fail('INVALID_OPERATIONS', '"operations" must be a non-empty array');
+  if (operations.length > MAX_OPERATIONS) throw fail('INVALID_OPERATIONS', `"operations" must contain at most ${MAX_OPERATIONS} items`);
+  return operations.map((raw, index) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw fail('INVALID_OPERATIONS', `operations[${index}] must be an object`);
+    const type = raw.type;
+    if (!Object.prototype.hasOwnProperty.call(OPERATION_KEYS, type)) {
+      throw fail('INVALID_OPERATIONS', `operations[${index}].type must be one of: ${Object.keys(OPERATION_KEYS).join(', ')}`);
+    }
+    checkOperationKeys(raw, index, type);
+    if (type === 'add_video') {
+      checkAbsFile(raw.path, index, 'path');
+      return { type, path: resolve(raw.path) };
+    }
+    if (type === 'add_image') {
+      checkAbsFile(raw.path, index, 'path');
+      checkOptionalNumber(raw, 'startMs', index, { integer: true, min: 0 });
+      checkOptionalNumber(raw, 'durationMs', index, { integer: true, min: 1 });
+      return {
+        type, path: resolve(raw.path),
+        ...(raw.startMs !== undefined ? { startMs: raw.startMs } : {}),
+        ...(raw.durationMs !== undefined ? { durationMs: raw.durationMs } : {}),
+      };
+    }
+    // add_text
+    if (typeof raw.text !== 'string' || !raw.text.length) throw fail('INVALID_OPERATIONS', `operations[${index}].text must be a non-empty string`);
+    checkOptionalNumber(raw, 'startMs', index, { integer: true, min: 0 });
+    checkOptionalNumber(raw, 'durationMs', index, { integer: true, min: 1 });
+    checkOptionalNumber(raw, 'size', index, { min: 0.0001 });
+    checkOptionalNumber(raw, 'x', index);
+    checkOptionalNumber(raw, 'y', index);
+    checkOptionalNumber(raw, 'scale', index, { min: 0.0001 });
+    checkOptionalNumber(raw, 'rotation', index);
+    if (raw.color !== undefined && (typeof raw.color !== 'string' || !raw.color.trim())) throw fail('INVALID_OPERATIONS', `operations[${index}].color must be a non-empty string`);
+    if (raw.bold !== undefined && typeof raw.bold !== 'boolean') throw fail('INVALID_OPERATIONS', `operations[${index}].bold must be a boolean`);
+    const { type: _type, ...rest } = raw;
+    return { type, ...rest };
+  });
+}
+
+export function normalizeExportOptions(exportOptions) {
+  if (!exportOptions || typeof exportOptions !== 'object' || Array.isArray(exportOptions)) {
+    throw fail('INVALID_EXPORT_OPTIONS', 'exportOptions must be an object with at least an absolute "directory"');
+  }
+  const { directory, title, resolution, format, frameRate, outputs } = exportOptions;
+  if (typeof directory !== 'string' || !directory || !isAbsolute(directory)) {
+    throw fail('INVALID_EXPORT_OPTIONS', 'exportOptions.directory must be an absolute path');
+  }
+  const unknown = Object.keys(exportOptions).filter((k) => !['directory', 'title', 'resolution', 'format', 'frameRate', 'outputs'].includes(k));
+  if (unknown.length) throw fail('INVALID_EXPORT_OPTIONS', `exportOptions has unknown field(s): ${unknown.join(', ')}`);
+  const normalized = { directory: resolve(directory), format: format ?? 'MP4', outputs: outputs ?? ['video'], wait: true };
+  if (title !== undefined) normalized.title = title;
+  if (resolution !== undefined) normalized.resolution = resolution;
+  if (frameRate !== undefined) normalized.frameRate = frameRate;
+  // Validate options using NativeBridgeClient's own rules without touching the network.
+  NativeBridgeClient.normalizeExportOptions(normalized);
+  return normalized;
+}
+
+/**
+ * Apply structured operations directly to a draft that is currently NOT open
+ * in the JianYing editor. Uses our own runtime client, never /editor/task.
+ */
+export async function editDraftDirect({
+  projectId,
+  draftDir,
+  draftName,
+  draftsRoot,
+  operations,
+  workspaceDir,
+  runtimeOptions = {},
+  runtimeFactory,
+  bridge,
+  onProgress,
+} = {}) {
+  if (typeof projectId !== 'string' || !projectId) throw fail('INVALID_PROJECT_ID', 'projectId is required');
+  const ops = validateOperations(operations);
+  const bridgeClient = bridge || new NativeBridgeClient();
+  const state = await bridgeClient.getEditorState();
+  if (state?.ready && state.projectId === projectId) {
+    throw fail('DRAFT_IS_OPEN_IN_EDITOR',
+      `Draft ${projectId} is currently open in the JianYing editor (${state.projectName || 'unknown'}). Switch the editor to another draft/close it before direct editing; the workflow edits the canonical draft file while closed and then opens it again.`,
+      { projectId, openProjectId: state.projectId });
+  }
+  const dir = draftDir !== undefined
+    ? assertDraftDirectory(draftDir)
+    : await resolveDraftDirectory({ projectId, draftName, draftsRoot: draftsRoot ?? defaultDraftsRoot(), bridge: bridgeClient });
+
+  const makeRuntime = runtimeFactory || ((opts) => new DraftRuntimeClient(opts));
+  const runtime = makeRuntime({
+    ...runtimeOptions,
+    ...(workspaceDir ? { workspaceDir } : {}),
+  });
+  try {
+    if (runtime.start) await runtime.start();
+    const session = await runtime.openDraft({ draftDir: dir, ...(workspaceDir ? { workspaceDir } : {}) });
+    const results = [];
+    const counts = { add_video: 0, add_image: 0, add_text: 0 };
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      let result;
+      if (op.type === 'add_video') result = await runtime.addVideo({ path: op.path });
+      else if (op.type === 'add_image') result = await runtime.addImage({ path: op.path, ...(op.startMs !== undefined ? { startMs: op.startMs } : {}), ...(op.durationMs !== undefined ? { durationMs: op.durationMs } : {}) });
+      else {
+        const { type: _type, ...textOptions } = op;
+        result = await runtime.addText(textOptions);
+      }
+      counts[op.type]++;
+      results.push({ index: i, type: op.type, ...result });
+      if (typeof onProgress === 'function') {
+        try { onProgress({ index: i, total: ops.length, type: op.type, result }); } catch { /* observer errors must not break editing */ }
+      }
+    }
+    const info = typeof runtime.getSessionInfo === 'function' ? runtime.getSessionInfo() : null;
+    const xml = typeof runtime.readXml === 'function' ? runtime.readXml() : null;
+    return {
+      projectId,
+      draftDir: dir,
+      session: info ? {
+        sessionId: info.sessionId, draftRef: info.draftRef, workspaceDir: info.workspaceDir,
+        revision: info.revision, segmentCount: info.segmentCount,
+      } : (session || null),
+      operations: results,
+      summary: { operationCount: ops.length, counts, revision: info?.revision ?? null, segmentCount: info?.segmentCount ?? null },
+      xml,
+    };
+  } finally {
+    if (runtime.close) { try { await runtime.close(); } catch { /* best effort */ } }
+  }
+}
+
+/** Edit an existing (currently closed) draft directly, then open it for preview. */
+export async function runDirectEditTask({
+  projectId, draftDir, draftName, draftsRoot, operations, workspaceDir,
+  runtimeOptions, runtimeFactory, bridge, onProgress, openAfter = true,
+} = {}) {
+  const edit = await editDraftDirect({ projectId, draftDir, draftName, draftsRoot, operations, workspaceDir, runtimeOptions, runtimeFactory, bridge, onProgress });
+  if (openAfter === false) return { projectId, draftDir: edit.draftDir, edit, opened: null, preview: null };
+  const bridgeClient = bridge || new NativeBridgeClient();
+  const opened = await bridgeClient.openDraft({ projectId, confirmSwitch: true });
+  const preview = await bridgeClient.getPreviewState({ projectId });
+  return { projectId, draftDir: edit.draftDir, edit, opened, preview };
+}
+
+/** Edit an existing (currently closed) draft directly, open it, verify timeline, export MP4. */
+export async function runDirectEditAndExport({
+  projectId, draftDir, draftName, draftsRoot, operations, workspaceDir,
+  runtimeOptions, runtimeFactory, bridge, onProgress, exportOptions,
+} = {}) {
+  const options = normalizeExportOptions(exportOptions);
+  const started = Date.now();
+  const edit = await editDraftDirect({ projectId, draftDir, draftName, draftsRoot, operations, workspaceDir, runtimeOptions, runtimeFactory, bridge, onProgress });
+  const bridgeClient = bridge || new NativeBridgeClient();
+  const opened = await bridgeClient.openDraft({ projectId, confirmSwitch: true });
+  const preview = await bridgeClient.getPreviewState({ projectId });
+  if (!preview || typeof preview.durationUs !== 'number' || preview.durationUs <= 0) {
+    throw fail('EMPTY_TIMELINE', `Draft ${projectId} opened with an empty timeline (preview.durationUs=${preview?.durationUs}); refusing to export.`, { projectId, preview });
+  }
+  const exported = await bridgeClient.startExport({ ...options, projectId });
+  return {
+    projectId, draftDir: edit.draftDir, edit, opened, preview, export: exported,
+    elapsedMs: Date.now() - started,
+  };
+}
+
+/** Create a new draft, edit it directly with our runtime, open it, verify timeline, export MP4. */
+export async function runDirectCreateEditAndExport({
+  name, draftId, draftsRoot, operations, workspaceDir,
+  runtimeOptions, runtimeFactory, bridge, onProgress, exportOptions,
+} = {}) {
+  if (typeof name !== 'string' || !name.trim()) throw fail('INVALID_DRAFT_NAME', 'name must be a non-empty string');
+  const options = normalizeExportOptions(exportOptions);
+  const ops = validateOperations(operations);
+  const started = Date.now();
+  const bridgeClient = bridge || new NativeBridgeClient();
+  const created = await bridgeClient.createDraft({ name, ...(draftId !== undefined ? { draftId } : {}) });
+  const dir = assertDraftDirectory(join(resolve(draftsRoot ?? defaultDraftsRoot()), created.name || name));
+  const edit = await editDraftDirect({ projectId: created.projectId, draftDir: dir, operations: ops, workspaceDir, runtimeOptions, runtimeFactory, bridge: bridgeClient, onProgress });
+  const opened = await bridgeClient.openDraft({ projectId: created.projectId, confirmSwitch: true });
+  const preview = await bridgeClient.getPreviewState({ projectId: created.projectId });
+  if (!preview || typeof preview.durationUs !== 'number' || preview.durationUs <= 0) {
+    throw fail('EMPTY_TIMELINE', `New draft ${created.projectId} opened with an empty timeline (preview.durationUs=${preview?.durationUs}); refusing to export.`, { projectId: created.projectId, preview });
+  }
+  const exported = await bridgeClient.startExport({ ...options, projectId: created.projectId });
+  return {
+    created, projectId: created.projectId, draftDir: dir, edit, opened, preview, export: exported,
+    elapsedMs: Date.now() - started,
+  };
+}

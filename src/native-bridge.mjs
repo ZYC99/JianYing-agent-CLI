@@ -269,7 +269,8 @@ export class NativeBridgeClient {
       context = context || sess.context.contextVersion;
     }
     const body = { projectId, requestId, agentSessionId: asid, contextVersion: context, prompt };
-    if (typeof channel === 'string' && channel) body.channel = channel;
+    // Note: JianYing 12.0.0 POST /editor/task rejects an unknown `channel` field in the JSON body
+    // with HTTP 400 `invalid_editor_task`; `channel` is validated against /editor/state above only.
     if (Array.isArray(attachmentPaths) && attachmentPaths.length) body.attachmentPaths = attachmentPaths;
     const response = await this._request('/editor/task', { method: 'POST', body, timeoutMs });
     if (!response || typeof response.taskId !== 'string' || !response.taskId) {

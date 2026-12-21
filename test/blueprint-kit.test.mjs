@@ -359,7 +359,7 @@ test('submitEditTask posts /editor/task with default channel=studio and queried 
   const taskCall = mock.calls.find((c) => c.method === 'POST' && c.path === '/editor/task');
   assert.equal(taskCall.body.projectId, 'p1');
   assert.equal(taskCall.body.prompt, '把视频加到主轨');
-  assert.equal(taskCall.body.channel, 'studio');
+  assert.equal(taskCall.body.channel, undefined);
   assert.equal(taskCall.body.agentSessionId, 'as-1');
   assert.equal(taskCall.body.contextVersion, 'ctx-1');
   assert.match(taskCall.body.requestId, /^[A-Za-z0-9_-]+$/);

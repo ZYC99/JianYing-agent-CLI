@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BlueprintKitError } from '../src/errors.mjs';
@@ -20,9 +21,12 @@ import {
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 class FakeClient {
-  constructor(overrides = {}) {
+  constructor(overrides = {}, options = {}) {
     this.calls = [];
     this.overrides = overrides;
+    this.draftsRoot = options.draftsRoot;
+    this.projects = options.projects ?? [];
+    this.state = options.editorState ?? { ready: true, projectId: 'other-proj', projectName: 'Other Draft' };
   }
   async _call(method, args) {
     this.calls.push({ method, args });
@@ -31,9 +35,20 @@ class FakeClient {
     if (typeof override === 'function') return override(args);
     if (override !== undefined) return override;
     switch (method) {
-      case 'createDraft': return { projectId: 'proj-new', name: args.name, status: 'created', draftId: args.draftId ?? 'AUTO-ID', response: { accepted: true } };
+      case 'getEditorState': return this.state;
+      case 'listProjects': return { projects: this.projects, hasMore: false, nextCursor: null };
+      case 'createDraft': {
+        if (this.draftsRoot) {
+          const dir = join(this.draftsRoot, args.name);
+          mkdirSync(dir, { recursive: true });
+          writeFileSync(join(dir, 'draft_info.json'), '{}');
+        }
+        return { projectId: 'proj-new', name: args.name, status: 'created', draftId: args.draftId ?? 'AUTO-ID', response: { accepted: true } };
+      }
       case 'getPreviewState': return { ready: true, projectId: args?.projectId ?? 'proj-1', projectName: 'Demo', timelineId: 'tl-1', timelineName: '时间线01', durationUs: 4200000, width: 1920, height: 1080, title: 'Demo', preview: { durationUs: 4200000 }, state: { ready: true } };
-      case 'openDraft': return { status: 'opened', projectId: args.projectId, switched: false, state: {} };
+      case 'openDraft':
+        this.state = { ready: true, projectId: args.projectId, projectName: 'Opened' };
+        return { status: 'opened', projectId: args.projectId, switched: true, state: this.state };
       case 'submitEditTask': return { taskId: 'task-1', projectId: args.projectId, channel: args.channel, status: 'running', terminal: false };
       case 'waitForEditTask': return { taskId: args.taskId, status: 'completed', terminal: true, lastMessage: 'done' };
       case 'startExport': return { started: { jobId: 'job-1', projectId: args.projectId }, result: { status: 'completed', terminal: true, videoPath: '/abs/out/demo.mp4' } };
@@ -42,6 +57,8 @@ class FakeClient {
     }
   }
   createDraft(args) { return this._call('createDraft', args); }
+  getEditorState(args) { return this._call('getEditorState', args); }
+  listProjects(args) { return this._call('listProjects', args); }
   getPreviewState(args) { return this._call('getPreviewState', args); }
   openDraft(args) { return this._call('openDraft', args); }
   submitEditTask(args) { return this._call('submitEditTask', args); }
@@ -50,15 +67,50 @@ class FakeClient {
   runCreateEditAndExport(args) { return this._call('runCreateEditAndExport', args); }
 }
 
+function makeFakeRuntimeFactory({ failOperation } = {}) {
+  const state = { instances: [], factory: null, created: [] };
+  state.factory = (options) => {
+    const runtime = {
+      options, calls: [], closed: false,
+      async start() { this.calls.push(['start']); },
+      async openDraft(args) { this.calls.push(['openDraft', args]); return { sessionId: 've-session-mcp', draftRef: 'local://fake', revision: 0 }; },
+      async addVideo(args) {
+        this.calls.push(['addVideo', args]);
+        if (failOperation === 'addVideo') throw new BlueprintKitError('DRAFT_COMMAND_FAILED', 'native rejected add_video');
+        return { type: 'add_video', path: args.path, revision: 1, segmentIds: ['seg-v1'] };
+      },
+      async addImage(args) { this.calls.push(['addImage', args]); return { type: 'add_image', path: args.path, assetRef: 'image1', revision: 2, refVerified: true }; },
+      async addText(args) { this.calls.push(['addText', args]); return { type: 'add_text', text: args.text, revision: 3, contentVerified: true }; },
+      getSessionInfo() { return { sessionId: 've-session-mcp', draftRef: 'local://fake', workspaceDir: '/tmp/ws', revision: 3, segmentCount: 2 }; },
+      readXml() { return '<draft></draft>'; },
+      async close() { this.closed = true; this.calls.push(['close']); },
+    };
+    state.instances.push(runtime);
+    state.created.push(options);
+    return runtime;
+  };
+  return state;
+}
+
+function makeTempDraftFixture(name = 'demo-draft') {
+  const root = mkdtempSync(join(tmpdir(), 'jyj-mcp-'));
+  const draftDir = join(root, name);
+  mkdirSync(draftDir, { recursive: true });
+  writeFileSync(join(draftDir, 'draft_info.json'), '{}');
+  const video = join(root, 'main.mp4'); writeFileSync(video, 'fake-video');
+  const image = join(root, 'title.png'); writeFileSync(image, 'fake-image');
+  return { root, name, draftDir, video, image };
+}
+
 function parseText(result) {
   assert.equal(result.content[0].type, 'text');
   return JSON.parse(result.content[0].text);
 }
 
-test('mcp server version matches package.json 0.3.0', () => {
+test('mcp server version matches package.json 0.4.0', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '0.3.0');
-  assert.equal(SERVER_VERSION, '0.3.0');
+  assert.equal(pkg.version, '0.4.0');
+  assert.equal(SERVER_VERSION, '0.4.0');
   assert.equal(SERVER_NAME, 'jianying-mcp');
   assert.equal(pkg.bin['jianying-mcp'], 'src/mcp.mjs');
   assert.equal(pkg.exports['./mcp'], './src/mcp.mjs');
@@ -71,9 +123,10 @@ test('initialize negotiates protocol version and advertises tools capability', a
   assert.equal(res.id, 1);
   assert.equal(res.result.protocolVersion, '2024-11-05');
   assert.deepEqual(res.result.capabilities, { tools: { listChanged: false } });
-  assert.deepEqual(res.result.serverInfo, { name: 'jianying-mcp', version: '0.3.0' });
+  assert.deepEqual(res.result.serverInfo, { name: 'jianying-mcp', version: '0.4.0' });
   assert.equal(typeof res.result.instructions, 'string');
-  assert.match(res.result.instructions, /NativeBridgeClient/);
+  assert.match(res.result.instructions, /videoeditor-service/);
+  assert.match(res.result.instructions, /not call|NOT call|does NOT call/);
   const fallback = await handle({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '1999-01-01' } });
   assert.equal(fallback.result.protocolVersion, '2025-06-18');
 });
@@ -115,8 +168,14 @@ test('tools/list exposes exactly the five stable real-draft NativeBridge tools w
   }
   assert.deepEqual(byName.jianying_create_draft.inputSchema.required, ['name']);
   assert.equal(byName.jianying_get_preview_state.inputSchema.required, undefined);
-  assert.deepEqual(byName.jianying_edit_task.inputSchema.required, ['projectId', 'prompt']);
-  assert.deepEqual(byName.jianying_edit_task.inputSchema.properties.channel.enum, ['studio']);
+  assert.deepEqual(byName.jianying_edit_task.inputSchema.required, ['projectId', 'operations']);
+  assert.equal(byName.jianying_edit_task.inputSchema.properties.prompt, undefined);
+  assert.equal(byName.jianying_edit_task.inputSchema.properties.channel, undefined);
+  assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.type, 'array');
+  assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.length, 3);
+  assert.deepEqual(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.map((o) => o.properties.type.const), ['add_video', 'add_image', 'add_text']);
+  assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.every((o) => o.additionalProperties === false), true);
+  assert.equal(byName.jianying_edit_task.inputSchema.properties.openAfter.type, 'boolean');
   assert.deepEqual(byName.jianying_export.inputSchema.required, ['projectId', 'directory']);
   assert.deepEqual(byName.jianying_export.inputSchema.properties.resolution.enum, EXPORT_RESOLUTIONS);
   assert.deepEqual(byName.jianying_export.inputSchema.properties.format.enum, EXPORT_FORMATS);
@@ -124,7 +183,9 @@ test('tools/list exposes exactly the five stable real-draft NativeBridge tools w
   assert.deepEqual(byName.jianying_export.inputSchema.properties.outputs.items.enum, EXPORT_OUTPUTS);
   assert.equal(byName.jianying_export.inputSchema.properties.directory.pattern, '^/');
   assert.match(byName.jianying_export.inputSchema.properties.directory.description, /Absolute|绝对路径/);
-  assert.deepEqual(byName.jianying_run_create_edit_and_export.inputSchema.required, ['name', 'prompt', 'directory']);
+  assert.deepEqual(byName.jianying_run_create_edit_and_export.inputSchema.required, ['name', 'operations', 'directory']);
+  assert.equal(byName.jianying_run_create_edit_and_export.inputSchema.properties.prompt, undefined);
+  assert.equal(byName.jianying_run_create_edit_and_export.inputSchema.properties.operations.type, 'array');
   assert.equal(byName.jianying_run_create_edit_and_export.inputSchema.properties.directory.pattern, '^/');
   assert.deepEqual(byName.jianying_run_create_edit_and_export.inputSchema.properties.format.enum, EXPORT_FORMATS);
 });
@@ -156,22 +217,50 @@ test('tools/call jianying_get_preview_state returns preview.durationUs with or w
   assert.equal(client.calls[1].args, undefined);
 });
 
-test('tools/call jianying_edit_task opens, submits with studio default and polls the task', async () => {
-  const client = new FakeClient();
-  const handle = createMcpHandler({ client });
+test('tools/call jianying_edit_task directly edits via our runtime (no built-in Studio agent) and opens the draft', async () => {
+  const fx = makeTempDraftFixture();
+  const client = new FakeClient({}, { draftsRoot: fx.root, projects: [{ project_id: 'proj-1', draft_name: fx.name }] });
+  const runtimeState = makeFakeRuntimeFactory();
+  const handle = createMcpHandler({ client, runtimeFactory: runtimeState.factory, workflowOptions: { draftsRoot: fx.root } });
   const res = await handle({
     jsonrpc: '2.0', id: 6, method: 'tools/call',
-    params: { name: 'jianying_edit_task', arguments: { projectId: 'proj-1', prompt: '加主轨视频和标题图', confirmSwitch: true, attachmentPaths: ['/abs/ref.png'], timeoutMs: 5000, pollMs: 100 } },
+    params: { name: 'jianying_edit_task', arguments: { projectId: 'proj-1', operations: [{ type: 'add_video', path: fx.video }, { type: 'add_text', text: 'MCP 标题', color: '#00FFFF', durationMs: 2000 }] } },
   });
+  assert.equal(res.result.isError, undefined);
   const payload = parseText(res.result);
   assert.equal(payload.ok, true);
+  assert.equal(payload.projectId, 'proj-1');
+  assert.equal(payload.draftDir, fx.draftDir);
+  assert.equal(payload.edit.summary.operationCount, 2);
+  assert.deepEqual(payload.edit.summary.counts, { add_video: 1, add_image: 0, add_text: 1 });
+  assert.equal(payload.edit.operations[0].type, 'add_video');
+  assert.equal(payload.edit.operations[1].text, 'MCP 标题');
   assert.equal(payload.opened.status, 'opened');
-  assert.equal(payload.submitted.taskId, 'task-1');
-  assert.equal(payload.task.status, 'completed');
-  assert.deepEqual(client.calls.map((c) => c.method), ['openDraft', 'submitEditTask', 'waitForEditTask']);
-  assert.deepEqual(client.calls[0].args, { projectId: 'proj-1', confirmSwitch: true });
-  assert.deepEqual(client.calls[1].args, { projectId: 'proj-1', prompt: '加主轨视频和标题图', channel: 'studio', attachmentPaths: ['/abs/ref.png'] });
-  assert.deepEqual(client.calls[2].args, { taskId: 'task-1', timeoutMs: 5000, pollMs: 100 });
+  assert.equal(payload.preview.durationUs, 4200000);
+  assert.deepEqual(client.calls.map((c) => c.method), ['getEditorState', 'listProjects', 'openDraft', 'getPreviewState']);
+  assert.deepEqual(client.calls[2].args, { projectId: 'proj-1', confirmSwitch: true });
+  assert.equal(client.calls.some((c) => c.method === 'submitEditTask' || c.method === 'waitForEditTask'), false);
+  const runtime = runtimeState.instances[0];
+  assert.equal(runtime.closed, true);
+  assert.deepEqual(runtime.calls.map((c) => c[0]), ['start', 'openDraft', 'addVideo', 'addText', 'close']);
+  const addTextCall = runtime.calls.find((c) => c[0] === 'addText');
+  assert.equal(addTextCall[1].text, 'MCP 标题');
+  assert.equal(addTextCall[1].color, '#00FFFF');
+  assert.equal(Object.prototype.hasOwnProperty.call(addTextCall[1], 'type'), false);
+});
+
+test('tools/call jianying_edit_task openAfter:false skips opening and preview', async () => {
+  const fx = makeTempDraftFixture();
+  const client = new FakeClient({}, { draftsRoot: fx.root, projects: [{ project_id: 'proj-1', draft_name: fx.name }] });
+  const runtimeState = makeFakeRuntimeFactory();
+  const handle = createMcpHandler({ client, runtimeFactory: runtimeState.factory, workflowOptions: { draftsRoot: fx.root } });
+  const res = await handle({ jsonrpc: '2.0', id: 61, method: 'tools/call', params: { name: 'jianying_edit_task', arguments: { projectId: 'proj-1', operations: [{ type: 'add_text', text: 'keep closed' }], openAfter: false } } });
+  const payload = parseText(res.result);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.opened, null);
+  assert.equal(payload.preview, null);
+  assert.deepEqual(client.calls.map((c) => c.method), ['getEditorState', 'listProjects']);
+  assert.equal(runtimeState.instances[0].closed, true);
 });
 
 test('tools/call jianying_export applies MP4/video defaults and forwards export options', async () => {
@@ -190,40 +279,64 @@ test('tools/call jianying_export applies MP4/video defaults and forwards export 
   });
 });
 
-test('tools/call jianying_run_create_edit_and_export forwards full pipeline args and exportOptions', async () => {
-  const client = new FakeClient();
-  const handle = createMcpHandler({ client });
+test('tools/call jianying_run_create_edit_and_export runs create → direct runtime edit → open → export', async () => {
+  const fx = makeTempDraftFixture();
+  const client = new FakeClient({}, { draftsRoot: fx.root });
+  const runtimeState = makeFakeRuntimeFactory();
+  const handle = createMcpHandler({ client, runtimeFactory: runtimeState.factory, workflowOptions: { draftsRoot: fx.root } });
   const res = await handle({
     jsonrpc: '2.0', id: 8, method: 'tools/call',
-    params: { name: 'jianying_run_create_edit_and_export', arguments: { name: 'AI成片', prompt: '编辑当前草稿', directory: '/abs/out', resolution: '1080P', frameRate: 30, editTimeoutMs: 60000, exportTimeoutMs: 120000, pollMs: 200 } },
+    params: { name: 'jianying_run_create_edit_and_export', arguments: { name: 'AI成片', draftId: 'D-123', operations: [{ type: 'add_video', path: fx.video }, { type: 'add_image', path: fx.image, durationMs: 1500 }], directory: fx.root, resolution: '1080P', frameRate: 30 } },
   });
+  assert.equal(res.result.isError, undefined);
   const payload = parseText(res.result);
   assert.equal(payload.ok, true);
   assert.equal(payload.created.projectId, 'proj-new');
-  assert.equal(client.calls[0].method, 'runCreateEditAndExport');
-  assert.deepEqual(client.calls[0].args, {
-    name: 'AI成片', draftId: undefined, prompt: '编辑当前草稿', channel: 'studio', confirmSwitch: false, attachmentPaths: undefined,
-    exportOptions: { directory: '/abs/out', title: undefined, resolution: '1080P', format: 'MP4', frameRate: 30, outputs: ['video'] },
-    editTimeoutMs: 60000, editPollMs: 200, exportTimeoutMs: 120000, exportPollMs: 200,
-  });
+  assert.equal(payload.projectId, 'proj-new');
+  assert.equal(payload.draftDir, join(fx.root, 'AI成片'));
+  assert.equal(payload.edit.summary.operationCount, 2);
+  assert.deepEqual(payload.edit.summary.counts, { add_video: 1, add_image: 1, add_text: 0 });
+  assert.equal(payload.opened.status, 'opened');
+  assert.equal(payload.preview.durationUs, 4200000);
+  assert.equal(payload.export.result.status, 'completed');
+  assert.deepEqual(client.calls.map((c) => c.method), ['createDraft', 'getEditorState', 'openDraft', 'getPreviewState', 'startExport']);
+  assert.deepEqual(client.calls[0].args, { name: 'AI成片', draftId: 'D-123' });
+  assert.equal(client.calls[2].args.confirmSwitch, true);
+  assert.deepEqual(client.calls[4].args, { directory: fx.root, format: 'MP4', outputs: ['video'], wait: true, resolution: '1080P', frameRate: 30, projectId: 'proj-new' });
+  assert.equal(client.calls.some((c) => c.method === 'runCreateEditAndExport' || c.method === 'submitEditTask'), false);
+  const runtime = runtimeState.instances[0];
+  assert.equal(runtime.closed, true);
+  assert.deepEqual(runtime.calls.map((c) => c[0]), ['start', 'openDraft', 'addVideo', 'addImage', 'close']);
+  const addImageCall = runtime.calls.find((c) => c[0] === 'addImage');
+  assert.equal(addImageCall[1].path, fx.image);
+  assert.equal(addImageCall[1].durationMs, 1500);
 });
 
 test('argument validation failures return isError:true INVALID_ARGUMENTS without calling the client', async () => {
+  const fx = makeTempDraftFixture();
   const cases = [
     ['jianying_create_draft', {}, /name/],
     ['jianying_create_draft', { name: '' }, /name/],
     ['jianying_create_draft', { name: 'ok', extra: 1 }, /unknown argument/],
     ['jianying_get_preview_state', { unexpected: true }, /unknown argument/],
-    ['jianying_edit_task', { projectId: 'p1' }, /prompt/],
-    ['jianying_edit_task', { projectId: 'p1', prompt: 'x', channel: 'legacy' }, /channel/],
+    ['jianying_edit_task', { projectId: 'p1' }, /operations/],
+    ['jianying_edit_task', { projectId: 'p1', prompt: 'x' }, /unknown argument/],
+    ['jianying_edit_task', { projectId: 'p1', operations: [] }, /operations/],
+    ['jianying_edit_task', { projectId: 'p1', operations: [{ type: 'add_text', text: '' }] }, /text/],
+    ['jianying_edit_task', { projectId: 'p1', operations: [{ type: 'add_video', path: 'relative.mp4' }] }, /absolute path/],
+    ['jianying_edit_task', { projectId: 'p1', operations: [{ type: 'add_video', path: '/abs/definitely-missing-video.mp4' }] }, /does not exist/],
+    ['jianying_edit_task', { projectId: 'p1', operations: [{ type: 'add_audio', path: fx.video }] }, /type/],
+    ['jianying_edit_task', { projectId: 'p1', operations: [{ type: 'add_text', text: 'x' }], openAfter: 'yes' }, /openAfter/],
     ['jianying_export', { projectId: 'p1', directory: 'relative/out' }, /absolute path/],
     ['jianying_export', { projectId: 'p1', directory: '/abs/out', resolution: '999P' }, /resolution/],
     ['jianying_export', { projectId: 'p1', directory: '/abs/out', format: 'AVI' }, /format/],
     ['jianying_export', { projectId: 'p1', directory: '/abs/out', frameRate: 29 }, /frameRate/],
     ['jianying_export', { projectId: 'p1', directory: '/abs/out', outputs: [] }, /outputs/],
     ['jianying_export', { projectId: 'p1', directory: '/abs/out', outputs: ['video', 'video'] }, /outputs/],
-    ['jianying_run_create_edit_and_export', { name: 'n', prompt: 'p' }, /directory/],
-    ['jianying_run_create_edit_and_export', { name: 'n', prompt: 'p', directory: '/abs/out', channel: 'legacy' }, /channel/],
+    ['jianying_run_create_edit_and_export', { name: 'n', operations: [{ type: 'add_text', text: 'x' }] }, /directory/],
+    ['jianying_run_create_edit_and_export', { name: 'n', operations: [{ type: 'add_text', text: 'x' }], directory: 'relative/out' }, /absolute path/],
+    ['jianying_run_create_edit_and_export', { name: 'n', operations: [], directory: '/abs/out' }, /operations/],
+    ['jianying_run_create_edit_and_export', { name: 'n', operations: [{ type: 'add_text', text: 'x' }], directory: '/abs/out', channel: 'legacy' }, /unknown argument/],
   ];
   for (const [tool, args, pattern] of cases) {
     const client = new FakeClient();
@@ -232,10 +345,24 @@ test('argument validation failures return isError:true INVALID_ARGUMENTS without
     assert.equal(res.result.isError, true, `${tool} should return isError`);
     const payload = parseText(res.result);
     assert.equal(payload.ok, false);
-    assert.equal(payload.code, 'INVALID_ARGUMENTS');
+    assert.equal(payload.code, 'INVALID_ARGUMENTS', `expected INVALID_ARGUMENTS for ${tool} ${JSON.stringify(args)}: ${JSON.stringify(payload)}`);
     assert.match(payload.message, pattern);
     assert.equal(client.calls.length, 0, `${tool} should fail before calling client for ${JSON.stringify(args)}`);
   }
+});
+
+test('runtime errors from our direct runtime surface as isError:true with original code and close runtime', async () => {
+  const fx = makeTempDraftFixture();
+  const client = new FakeClient({}, { draftsRoot: fx.root, projects: [{ project_id: 'proj-1', draft_name: fx.name }] });
+  const runtimeState = makeFakeRuntimeFactory({ failOperation: 'addVideo' });
+  const handle = createMcpHandler({ client, runtimeFactory: runtimeState.factory, workflowOptions: { draftsRoot: fx.root } });
+  const res = await handle({ jsonrpc: '2.0', id: 91, method: 'tools/call', params: { name: 'jianying_edit_task', arguments: { projectId: 'proj-1', operations: [{ type: 'add_video', path: fx.video }] } } });
+  assert.equal(res.result.isError, true);
+  const payload = parseText(res.result);
+  assert.equal(payload.code, 'DRAFT_COMMAND_FAILED');
+  assert.match(payload.message, /native rejected add_video/);
+  assert.equal(runtimeState.instances[0].closed, true);
+  assert.equal(client.calls.some((c) => c.method === 'openDraft'), false);
 });
 
 test('BlueprintKitError from client is returned as exact isError result and never crashes', async () => {
@@ -355,7 +482,7 @@ test('stdio child process: stdout contains only valid JSON-RPC 2.0 messages and 
   const byId = Object.fromEntries(messages.map((m) => [String(m.id), m]));
   assert.equal(byId['1'].result.protocolVersion, '2024-11-05');
   assert.equal(byId['1'].result.serverInfo.name, 'jianying-mcp');
-  assert.equal(byId['1'].result.serverInfo.version, '0.3.0');
+  assert.equal(byId['1'].result.serverInfo.version, '0.4.0');
   assert.deepEqual(byId['2'].result.tools.map((t) => t.name), [
     'jianying_create_draft', 'jianying_get_preview_state', 'jianying_edit_task', 'jianying_export', 'jianying_run_create_edit_and_export',
   ]);

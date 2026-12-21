@@ -4,9 +4,9 @@
 
 <h1 align="center">JianYing Agent CLI</h1>
 
-<p align="center">An automation toolkit for AI agents driving JianYing Pro: create drafts from natural language, write real edits, and export MP4 in one step.</p>
+<p align="center">Let your own external agent edit real JianYing drafts and export MP4 — without invoking JianYing's built-in Studio Agent or consuming its agent credits/model quota.</p>
 
-<p align="center"><a href="./README.md">中文</a></p>
+<p align="center"><a href="README.md">中文</a></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg?style=flat-square" alt="License: MIT"></a>
@@ -14,394 +14,370 @@
   <img src="https://img.shields.io/badge/platform-macOS-lightgrey.svg?style=flat-square&logo=apple&logoColor=white" alt="Platform: macOS">
   <img src="https://img.shields.io/badge/JianYing%20Pro-12.0.0%20tested-blue.svg?style=flat-square" alt="JianYing Pro 12.0.0 tested">
   <img src="https://img.shields.io/badge/dependencies-0-brightgreen.svg?style=flat-square" alt="Zero dependencies">
-  <img src="https://img.shields.io/badge/tests-43%20passing-success.svg?style=flat-square" alt="43 tests passing">
+  <img src="https://img.shields.io/badge/tests-63%20passing-success.svg?style=flat-square" alt="63 tests passing">
+  <img src="https://img.shields.io/badge/version-0.4.0-orange.svg?style=flat-square" alt="Version 0.4.0">
   <img src="https://img.shields.io/badge/MCP-stdio%20server-purple.svg?style=flat-square" alt="MCP stdio server">
-</p>
-
-<p align="center">
-  <a href="#architecture">Architecture</a> ·
-  <a href="#key-features">Features</a> ·
-  <a href="#quick-start">Quick Start</a> ·
-  <a href="#cli-reference">CLI</a> ·
-  <a href="#library-api">API</a> ·
-  <a href="#known-limitations-and-verified-boundaries">Limitations</a>
 </p>
 
 ---
 
-> The npm package and the CLI command are both named `jianying-blueprint-kit`. It has not been published to npm yet, so please install it from this repository.
+> Package, CLI and MCP names: `jianying-blueprint-kit`, `jianying-blueprint-kit`, `jianying-mcp`. Not yet published to npm; install from this repository or the release tarball.
 
-## Overview
+## Introduction
 
-**JianYing Agent CLI** (`jianying-blueprint-kit`) is a **zero-dependency kernel library + thin CLI** built for AI agents such as Codex and Claude Code, used to automate JianYing Pro on macOS (tested version: 12.0.0 build 13700).
+**JianYing Agent CLI** (`jianying-blueprint-kit`) is a zero-dependency Node.js toolkit (kernel library + thin CLI + standard MCP stdio server) for automating JianYing Pro on macOS (verified against **12.0.0 build 13700**).
 
-The project splits automated editing into two clearly separated layers:
+Starting with v0.4.0, the default editing path is no longer "send a natural-language prompt to JianYing's built-in Studio Agent". Instead, **your own external agent decides the edits and directly drives JianYing's bundled local `videoeditor-service` native runtime**, writes structured operations into the real draft and exports MP4 through JianYing's export engine. It never calls `POST /editor/task`, never goes through the built-in Studio Agent, and consumes no JianYing agent credits or LLM quota.
 
-- **Real edits and export (`NativeBridgeClient`)**: connects directly to the local native bridge (loopback HTTP) to create drafts, open drafts, submit **Studio editing agent** tasks, poll progress, and export playable MP4 files.
-- **Blueprint validation and template guardrails (`BlueprintKit`)**: inside a host shell authorized for `lyra-cli`, provides protocol validation, main-track seeding for drafts with no tracks, absolute-layout text and transparent PNG overlay templates, and consistently asserts results by `err_code` + readback.
+## Features
 
-Every command outputs JSON, and every error is a `BlueprintKitError` with a `code`, so agents can determine status reliably without relying on fragile exit codes or log parsing.
-
-It also ships a zero-dependency standard **MCP stdio Server** (`jianying-mcp`, `src/mcp.mjs`) for Cursor, Claude Desktop and other Model Context Protocol clients. It exposes only the real-draft `NativeBridgeClient` tools.
+- **Direct external-agent editing (v0.4.0 core)**: `DraftRuntimeClient` launches JianYing's own `videoeditor-service` (`Contents/Frameworks/bun` + `videoeditor_addon.node`, Unix-socket JSONL) and performs `player/create` → `player/load` → `edit/syncBlueprint` → `edit/runLyraCommand` (`draft edit` / `draft blueprint resource` / `draft blueprint selection`) → `edit/applyBlueprintTarget` → `draft/writeFile` (native encrypted persistence) → readback verification. No built-in LLM, no credits.
+- **Three structured edit operations**: `add_video` (full source video appended to main track), `add_image` (multi-track image/transparent-PNG overlay via resource import + selection/apply), `add_text` (absolute-layout text avoiding `-100707 static-layout`). Ordered list of 1–50 operations.
+- **One-call output**: `runDirectCreateEditAndExport` / CLI `run-create-export` / MCP `jianying_run_create_edit_and_export` chains "create draft → direct runtime edit & commit → open in JianYing → verify `preview.durationUs > 0` → export MP4 and poll completion".
+- **Edit existing drafts**: `runDirectEditTask` / `runDirectEditAndExport` / CLI `edit-task` / `run-export` / MCP `jianying_edit_task`. The target draft must be **closed** in the editor (the workflow edits canonical `draft_info.json` while closed, then opens it; an open target fails with `DRAFT_IS_OPEN_IN_EDITOR`).
+- **Real export foundation**: `NativeBridgeClient` still handles draft creation, open/switch, `/editor/state` + `preview.durationUs`, `start_export` and `export_status` polling; empty timelines are blocked with `EMPTY_TIMELINE` before calling the native exporter.
+- **Zero-dependency MCP stdio server**: `jianying-mcp` exposes 5 real-draft tools. `jianying_edit_task` and `jianying_run_create_edit_and_export` now take structured `operations` for direct external editing; they no longer accept `prompt`/built-in Studio channel.
+- **Compatibility layers**: `NativeBridgeClient` keeps legacy built-in Studio methods (`submitEditTask` / `waitForEditTask` / `runEditAndExport` / `runCreateEditAndExport`) for old callers, but MCP/CLI never call them. `BlueprintKit` remains as the auxiliary lyra shadow guardrail/template layer.
 
 ## Architecture
 
 ```mermaid
-flowchart TB
-    A["AI Agent<br/>Prompt · CLI · Node API"]
-
-    subgraph NB["NativeBridgeClient · real edits and export (any local shell)"]
-        direction LR
-        B1["createDraft"] --> B2["openDraft"] --> B3["submitEditTask<br/>channel: studio"] --> B4["waitForEditTask"] --> B5{"preview.durationUs > 0 ?"}
-        B5 -- yes --> B6["startExport<br/>poll export_status"] --> MP4["MP4 output"]
-        B5 -- no --> B7["throw EMPTY_TIMELINE"]
+flowchart LR
+    subgraph YOUR["Your external agent (any LLM/rules/orchestration)"]
+        A["Decide operations: add_video / add_image / add_text"]
     end
 
-    subgraph BK["BlueprintKit · blueprint guardrails and templates (needs a lyra-cli-authorized host shell)"]
-        direction LR
-        C1["sync --include-tracks"] --> C2["auto-seed main track if no tracks"] --> C3["selection → plan → apply --sync"] --> C4["read-only readback check"]
+    subgraph WF["external-workflow.mjs · direct editing orchestration (no built-in agent)"]
+        W1["createDraft / resolveDraftDirectory"]
+        W2["editDraftDirect / runDirect*"]
+        W3["openDraft(confirmSwitch:true) → preview.durationUs>0 check"]
+        W4["startExport → poll export_status"]
     end
 
-    A ==> NB
-    A -.-> BK
-    B3 --> APP["JianYing app draft directory<br/>visible and exportable in the editor UI"]
-    BK --> SHADOW["lyra shadow storage .agent/w/&lt;ref&gt;<br/>not visible in the editor UI"]
+    subgraph RT["draft-runtime.mjs · DraftRuntimeClient"]
+        R1["Launch standalone videoeditor-service<br/>bun + videoeditor_addon.node"]
+        R2["Unix socket JSONL · protocolVersion 1<br/>player/create·load·destroy"]
+        R3["edit job: syncBlueprint · runLyraCommand<br/>applyBlueprintTarget · previewBlueprint"]
+        R4["draft/writeFile native encrypted commit (cipherType 256)<br/>workspace/current_draft.xml readback verification"]
+    end
+
+    subgraph APP["JianYing Pro 12"]
+        V["Local native editing runtime / draft files<br/>draft_info.json + workspace/current_draft.xml"]
+        EX["JianYing app: open draft / preview / export engine"]
+    end
+
+    A --> W1 --> W2 --> R1 --> R2 --> R3 --> R4 --> V
+    W2 --> W3 --> EX --> W4 --> EX
 ```
 
-| Module | Core responsibility | Explicitly out of scope |
+### Module Responsibilities
+
+| Module | Responsibility | What it does NOT do |
 |---|---|---|
-| `NativeBridgeClient`<br>`src/native-bridge.mjs` | Real draft creation and opening, submitting and polling Studio edit tasks, preview duration checks, MP4 export | Does not call `lyra-cli`; no blueprint XML / template validation |
-| `BlueprintKit` + `LocalLyraExecutor`<br>`src/blueprint-kit.mjs` | Blueprint validation, main-track seeding for drafts with no tracks, `err_code` + readback assertions, `-100707` fallback, absolute-layout text template, transparent PNG overlays, per-`--ref` workspace isolation | Does **not write** to the JianYing app draft directory (only lands in `.agent/w/<ref>` shadow storage) and cannot serve on its own as the final write before export |
-| `src/cli.mjs` | Thin wrapper: parses `--key value` arguments, calls kernel methods, outputs JSON (on failure returns `{ok:false, code, message}` and exits non-zero) | No business logic, retries, or state machine |
-| `src/mcp.mjs`<br>`jianying-mcp` | Thin MCP wrapper (stdio JSON-RPC 2.0): exposes only 5 real-draft `NativeBridgeClient` tools; stdout carries only valid JSON-RPC messages; validation/execution failures return `isError: true` | No business logic, no changes to `NativeBridgeClient` core; **does not expose** shadow-only BlueprintKit / `lyra-cli` tools |
+| `src/draft-runtime.mjs`<br>`DraftRuntimeClient` / `VideoEditorGateway` | Launch/connect JianYing's standalone `videoeditor-service`; handshake, lanes, job protocol, player session, blueprint workspace init/sync, embedded commands, selection/apply, native `draft/writeFile` commit and readback verification | Does not call the built-in LLM/Studio Agent; does not write lyra shadow storage |
+| `src/external-workflow.mjs` | Argument validation (`operations` / `exportOptions`), draft directory resolution, closed-draft check, direct edit orchestration, open/preview-check/export orchestration | No UI, no export engine reimplementation |
+| `src/native-bridge.mjs`<br>`NativeBridgeClient` | Draft creation, open/switch, editor state/preview, `startExport`; legacy built-in Studio methods kept for compatibility | MCP/CLI never call its built-in Agent methods |
+| `src/blueprint-kit.mjs`<br>`BlueprintKit` | Auxiliary shadow guardrails, `err_code`+readback assertions, selection/plan/template builders | Shadow workspace only; cannot be the final draft write for export |
+| `src/cli.mjs` | Thin JSON CLI: direct editing commands + auxiliary blueprint commands + `export` | No longer accepts `--prompt` to drive the built-in Agent |
+| `src/mcp.mjs` | Zero-dependency MCP stdio server; 5 real-draft tools; structured `operations` for edit tools | No shadow/blueprint tools; no built-in Agent calls |
 
-> **Key finding**: content written through `lyra-cli` in a Hub-authorized shell stays only in shadow storage, which the JianYing UI cannot read; exporting directly fails with `409 window_not_ready` or "timeline is empty". Edits that can actually be exported must be written through the **Studio editing agent** (`NativeBridgeClient.submitEditTask`, `channel: "studio"`).
+## How direct external editing works (verified protocol)
 
-## Key Features
-
-- **One-step video output**: a single `run-create-export` command chains "create draft → open → Studio edit → poll → preview check → export MP4".
-- **Two decoupled layers**: real writes go through the native bridge, while protocol validation and template preparation go through the blueprint library, so shadow state is never mistaken for real edits.
-- **Empty-timeline pre-check**: automatically verifies `preview.durationUs > 0` before exporting and throws `EMPTY_TIMELINE` immediately if the timeline is empty, avoiding a pointless `start_export` call.
-- **Composable API**: provides the atomic methods `createDraft` / `openDraft` / `submitEditTask` / `waitForEditTask` / `getPreviewState` / `startExport`, as well as the high-level pipelines `runEditAndExport` / `runCreateEditAndExport`.
-- **Strict guardrails**: forces `sync --include-tracks` before each operation, auto-seeds a main track when there are no tracks, isolates workspaces per `--ref`, and treats an operation as successful only with `err_code === 0` + an actual readback.
-- **Reliable text and title styling**: the default `addText` uses an absolute-layout template (`layout="absolute" x=0 y=0.32 …`) to avoid `-100707`; for complex styled titles, **transparent PNG overlays** are recommended as the most reliable verified approach (see `examples/make_title_overlay.py`).
-- **Agent-native experience**: JSON input and output throughout, structured error codes, and bundled [`SKILL.md`](SKILL.md) and [`AGENTS.md`](AGENTS.md) for plugging straight into other AI workflows.
-- **Zero third-party dependencies**: uses only Node.js built-in modules (≥ 18.17).
-- **Standard MCP server**: `jianying-mcp` (stdio JSON-RPC 2.0, zero dependencies) exposes `jianying_create_draft`, `jianying_get_preview_state`, `jianying_edit_task`, `jianying_export`, `jianying_run_create_edit_and_export` for Cursor / Claude Desktop.
-
-## Requirements
-
-- **System and app**: macOS with JianYing Pro running (required for native-bridge commands).
-- **Runtime**: Node.js ≥ 18.17 (ESM).
-- **Native-bridge discovery file**: reads `$TMPDIR/infinite-canvas-native-bridge.json` by default; can be overridden with `--discovery <path>`, the constructor option `{ discoveryPath }`, or the `JIANYING_NATIVE_BRIDGE_DISCOVERY` environment variable.
-- **Editing channel**: `editorAgentSupport.channel` from `GET /editor/state` must be `"studio"`.
-- **Blueprint commands**: must run in a **host shell authorized for `lyra-cli`** (such as a Hub / Studio agent's `exec_command`).
-- **Optional dependencies**: `ffmpeg` / `ffprobe` (used to auto-seed a placeholder video for drafts with no tracks and to check exported videos).
+1. `DraftRuntimeClient` spawns a standalone `videoeditor-service.mjs` using JianYing's bundled Bun, setting `CUSTOM_AGENT_NATIVE_ADDON_DIR` (locating `videoeditor_addon.node`) and `VIDEOEDITOR_SERVICE_ENDPOINT`. Default socket: `$TMPDIR/jianying-kit-ve-<pid>.sock` (or `/tmp/jianying-kit-ve-<pid>.sock` when the path would be too long); log: `$TMPDIR/jianying-blueprint-kit-videoeditor-<pid>.log`.
+2. Each connection starts with a `system/health` handshake (`protocolVersion:1`, `persistent-jsonl-v1`, lanes `control`/`bulk`/`observation`). Observed health: `ready:true, editOperationProtocol:1, draftWorkerProtocol:1, operationResultAckProtocol:1`.
+3. `player/create {kind:"draft",serviceGeneration:1}` → `sessionId`; `player/load {draftPath, workspacePath}` loads the real App draft folder.
+4. The blueprint workspace is seeded with 5 template files (`blueprint.json` / `target_draft.xml` / `current_draft.xml` / `resource_map.json` / `id_map.json`). An `edit/syncBlueprint` job returns the draft as XML (`current_draft.xml` / `target_draft.xml`) plus `segment_count` and `revision`.
+5. All edit operations run as `edit` jobs (`job/submitOperation` → poll `job/getSummary` → `job/getOperationResult` → `job/ackOperationResult`):
+   - `add_video`: `runLyraCommand args:["draft","edit","--ref","local://<name>","--add","type=video;resource=local://<abs>"]` → returns `draftChanged:true, revision, draftSnapshot` → `draft/writeFile` commits the draft `draft_info.json` (native encrypted persistence: `{accepted:true,cipherType:256,encrypted:true}`). The client then refreshes the session (`destroy/create/load/sync`).
+   - `add_image`: `runLyraCommand "draft blueprint resource --workspace <ws> --import '[{\"path\":\"<abs>\"}]'"` binds an `asset_id` (e.g. `image1`) → `draft blueprint selection --workspace <ws> --ref local://<name> --selection 'draft.select("multi").appendXml(`<image .../>`);'` → `applyBlueprintTarget` → `draft/writeFile` → verify `ref="image1"` in `current_draft.xml`.
+   - `add_text`: same selection/apply path with an absolute-layout `<text>` fragment (`layout="absolute" x y scale rotation max_width=-1 max_height=-1`) → `applyBlueprintTarget` → `draft/writeFile` → verify decoded text in readback XML.
+6. The workflow then calls `NativeBridgeClient.openDraft({projectId, confirmSwitch:true})` so JianYing opens the committed draft, verifies `preview.durationUs > 0`, calls `startExport` and polls until `status:"completed"`.
+7. Verified results (2026-12-21, JianYing 12.0.0 build 13700): a throwaway draft `lyra-ext-poc-1221-220332` with a 2s test-pattern main video + absolute-layout text `EXT-POC-1797861877845` opened with `preview:{durationUs:2000000,width:1280,height:720}` and `activeTaskId:""` (built-in agent idle); export at 480P/MP4/30fps took **4.50s** and produced 630,156 B / 2.000s / 854×480 H.264+AAC; an extracted 1.0s frame shows the test video and yellow text. A live check of the 0.4.0 module on draft `lyra-ext-poc2-1221-221000` appended `FORMAL-EXT-1797862444094` (`contentVerified:true`, `preview.durationUs:2000000`, export `status:"completed"`, total 35.16s including standalone service startup). Artifacts live outside the repo under `jianying-mcp-recon/poc-external-edit/` (`POC-RESULTS.md`, `exports/ext-poc.mp4`, `exports/ext-formal-poc.mp4`).
 
 ## Quick Start
 
-### 1. Installation
+### Requirements
+
+- macOS with JianYing Pro 12 installed (default `/Applications/VideoFusion-macOS.app`; override with `JIANYING_APP_PATH` or `appPath`). JianYing must be running for editing/export with `/editor/state` `ready:true` (verified 12.0.0 build 13700).
+- Node.js ≥ 18.17 (ESM).
+- Native-bridge discovery file: default `$TMPDIR/infinite-canvas-native-bridge.json` (`{port,token,...}`); override with `new NativeBridgeClient({ discoveryPath })` or `JIANYING_NATIVE_BRIDGE_DISCOVERY`.
+- Drafts root: default `~/Movies/JianyingPro/User Data/Projects/com.lveditor.draft`; override via `JIANYING_DRAFTS_ROOT`, workflow `draftsRoot`, CLI `--drafts-root`, or pass `--draft-dir`.
+- Optional `ffmpeg`/`ffprobe` (BlueprintKit seed placeholder video, frame extraction/checks).
+
+### Install
 
 ```bash
-git clone https://github.com/bear-0329/JianYing-agent-CLI.git
-cd JianYing-agent-CLI
-
-# Run directly
-node src/cli.mjs --help
-
-# Or pack locally and install globally (dist/ is not committed to the repository)
-npm pack --pack-destination dist
-npm install -g ./dist/jianying-blueprint-kit-0.3.0.tgz
+npm install -g ./dist/jianying-blueprint-kit-0.4.0.tgz   # provides jianying-blueprint-kit and jianying-mcp
 jianying-blueprint-kit --help
+which jianying-mcp
+# or as a project dependency
+npm install ./dist/jianying-blueprint-kit-0.4.0.tgz
 ```
 
-Importing it as a library:
+### 30-second start: new draft → direct external edit → export (no built-in agent)
 
 ```js
-import { NativeBridgeClient, BlueprintKit, LocalLyraExecutor, BlueprintKitError } from 'jianying-blueprint-kit';
-// Subpath imports are supported: 'jianying-blueprint-kit/native-bridge', 'jianying-blueprint-kit/blueprint-kit', 'jianying-blueprint-kit/mcp'
-```
+import { runDirectCreateEditAndExport } from 'jianying-blueprint-kit';
 
-### 2. Create a draft, edit, and export an MP4 in one step
-
-Make sure JianYing is running, then run this in a normal terminal:
-
-```bash
-node src/cli.mjs run-create-export \
-  --name "我的AI成片" \
-  --prompt "把 /abs/main.mp4 加到主轨，把 /abs/title.png 叠加到副轨 0-3000ms" \
-  --directory /abs/out \
-  --title demo \
-  --resolution 480P --format MP4 --frame-rate 30 --outputs video
-```
-
-The equivalent Node call:
-
-```js
-import { NativeBridgeClient } from './src/native-bridge.mjs';
-
-const bridge = new NativeBridgeClient();
-const run = await bridge.runCreateEditAndExport({
-  name: '我的AI成片',
-  prompt: '把 /abs/main.mp4 加到主轨，把 /abs/title.png 叠加到副轨 0-3000ms。',
+const run = await runDirectCreateEditAndExport({
+  name: 'My External Agent Video',
+  operations: [
+    { type: 'add_video', path: '/abs/main.mp4' },
+    { type: 'add_image', path: '/abs/title-overlay.png', startMs: 0, durationMs: 3000 },
+    { type: 'add_text', text: 'Title copy', startMs: 0, durationMs: 3000, color: '#FFD400', y: 0.32 },
+  ],
   exportOptions: {
-    directory: '/abs/out',
-    title: 'demo',
-    resolution: '480P',
-    format: 'MP4',
-    frameRate: 30,
-    outputs: ['video'],
+    directory: '/abs/output', title: 'my-export', resolution: '480P',
+    format: 'MP4', frameRate: 30, outputs: ['video'],
   },
 });
-
-console.log(run.created.projectId, run.export.result.videoPath, run.elapsedMs);
+console.log(run.projectId, run.edit.summary, run.preview.durationUs, run.export.result.videoPath, run.elapsedMs);
 ```
 
-If the target draft already exists, use `run-export --project-id <id> …` or `bridge.runEditAndExport({ projectId, prompt, exportOptions })` instead.
+Existing draft (must be closed in the editor):
+
+```js
+import { runDirectEditAndExport, runDirectEditTask } from 'jianying-blueprint-kit';
+
+const run = await runDirectEditAndExport({
+  projectId: '4A8A4A90-409C-4E80-AAA5-4BA979BAD256',
+  operations: [{ type: 'add_text', text: 'New title', durationMs: 2000 }],
+  exportOptions: { directory: '/abs/output', title: 'existing-draft', resolution: '480P', format: 'MP4', frameRate: 30, outputs: ['video'] },
+});
+// Edit only and open for preview:
+const task = await runDirectEditTask({ projectId, operations: [{ type: 'add_text', text: 'hello' }], openAfter: true });
+```
+
+### Structured `operations`
+
+| type | Required | Optional (default) | Notes |
+|---|---|---|---|
+| `add_video` | `path` existing absolute file | — | Append full source video to the main track |
+| `add_image` | `path` existing absolute file | `startMs` (0), `durationMs` (3000) | Overlay on `multi` track; use a full-canvas transparent PNG (e.g. 1080×1920) for titles; native readback normalizes it to centered full-frame |
+| `add_text` | `text` non-empty string | `startMs` (0), `durationMs` (3000), `size` (12), `color` ("#FFFFFF"), `bold` (true), `x` (0), `y` (0.32), `scale` (1), `rotation` (0) | Absolute-layout text avoiding `-100707 static-layout`; native readback normalizes `y=0.32` to `offset_y="16%"`; assert decoded text, not pixels |
+
+Limits: non-empty array, max 50 items; absolute existing file paths; unknown types/fields or invalid numbers fail with `INVALID_OPERATIONS` (MCP maps to `INVALID_ARGUMENTS`). **Keep source media files in place** (current implementation does not relocate assets into the draft folder; see Limitations).
+
+### Directly using `DraftRuntimeClient`
+
+```js
+import { DraftRuntimeClient } from 'jianying-blueprint-kit';
+
+const runtime = new DraftRuntimeClient({ /* appPath?, endpoint?, workspaceRoot?, logPath?, pollMs?, jobTimeoutMs? */ });
+try {
+  const opened = await runtime.openDraft({ draftDir: '/Users/.../com.lveditor.draft/<draft>' });
+  // opened: {sessionId, draftDir, draftInfoPath, workspaceDir, draftRef, revision, baseRevision, segmentCount, xml, sync}
+  await runtime.addVideo({ path: '/abs/main.mp4' });
+  await runtime.addImage({ path: '/abs/title.png', startMs: 0, durationMs: 3000 });
+  await runtime.addText({ text: 'Title', durationMs: 3000, size: 12, color: '#FFFFFF', y: 0.32 });
+  console.log(runtime.getSessionInfo(), runtime.readXml());
+  await runtime.sync();
+} finally {
+  await runtime.close(); // destroy player session, close gateway, SIGTERM/SIGKILL child, remove socket
+}
+```
 
 ## CLI Reference
 
-Usage: `jianying-blueprint-kit <command> [options]` (all commands output JSON).
+All commands print JSON; failures print `{ok:false,code,message,errCode?,errMsg?}` to stderr with a non-zero exit code.
 
-### Native-bridge commands (work in a normal terminal; JianYing must be running)
+### Direct editing commands (any local shell, JianYing running)
 
-| Command | Description | Key options |
-|---|---|---|
-| `create-draft` | Create a draft (does not switch the current UI) | `--name <name> [--draft-id <id>]` |
-| `edit-task` | Open a draft, submit a Studio edit task, and poll until it reaches a terminal state | `--project-id <id> --prompt <text> [--channel studio] [--confirm-switch] [--attachments a,b] [--poll-ms 3000] [--timeout-ms 1800000]` |
-| `export` | Export the current draft | `--project-id <id> --directory <abs dir> [--title t] [--resolution 1080P] [--format MP4] [--frame-rate 30] [--outputs video] [--request-id id] [--no-wait] [--allow-empty-timeline]` |
-| `run-export` | Open → Studio edit → poll → preview check → export | `--project-id <id> --prompt <text> --directory <abs dir> [export options] [--channel studio] [--confirm-switch] [--edit-timeout-ms 1800000] [--export-timeout-ms 600000] [--poll-ms 2000] [--discovery <path>]` |
-| `run-create-export` | Create a draft and run the full `run-export` flow | `--name <name> --prompt <text> --directory <abs dir> [same optional flags as above]` |
+```bash
+OPS='[{"type":"add_video","path":"/abs/main.mp4"},{"type":"add_image","path":"/abs/title.png","startMs":0,"durationMs":3000},{"type":"add_text","text":"Title copy","startMs":0,"durationMs":3000}]'
+# Or use --ops-file /abs/ops.json
 
-### Blueprint commands (require a host shell authorized for `lyra-cli`)
+jianying-blueprint-kit create-draft --name "AI video 01" [--draft-id <id>] [--discovery <path>]
 
-| Command | Description | Key options |
-|---|---|---|
-| `prepare` | Initialize the workspace, sync, and auto-seed a main track if there are no tracks | `--ref <local://...> [--workspaces <dir>] [--seed-video <mp4>]` |
-| `add-text` | Add text (absolute-layout template by default) and verify by readback | `--ref <local://...> --text <text> [--start-ms 0] [--duration-ms 3000] [--size 12] [--color #FFFFFF] [--bold true] [--x 0] [--y 0.32] [--scale 1] [--rotation 0] [--seed-video <mp4>]` |
-| `import-asset` | Import a local asset and return its `assetId` | `--ref <local://...> --path <file>` |
-| `add-image` | Overlay an imported asset on the timeline and verify by readback | `--ref <local://...> --asset-ref <image1> [--start-ms 0] [--duration-ms 3000] [--x 0] [--y 0] [--scale 1]` |
-| `status` | Read-only readback of the draft state | `--ref <local://...>` |
+# Edit an existing (closed) draft; default opens it and returns preview; --no-open only commits
+jianying-blueprint-kit edit-task --project-id <id> --operations "$OPS" \
+  [--no-open] [--draft-dir <abs>] [--workspace-dir <abs>] [--drafts-root <abs>] \
+  [--app-path <abs>] [--workspace-root <abs>] [--endpoint <sock>] [--discovery <path>]
 
-**Common optional flags**: `--workspaces <dir>` (defaults to `$BLUEPRINT_KIT_WORKSPACES` or `<cwd>/.blueprint-workspaces`), `--cwd`, `--ffmpeg`, `--discovery <path>`, `--confirm-switch` (required to switch away from another draft that is already open).
+# Export the currently open draft
+jianying-blueprint-kit export --project-id <id> --directory /abs/out \
+  [--title demo] [--resolution 480P] [--format MP4] [--frame-rate 30] [--outputs video] \
+  [--request-id id] [--no-wait] [--allow-empty-timeline] [--discovery <path>]
 
-**Return values and error conventions**:
-- `add-text` / `add-image`: `ok: true` means the readback confirmed the text or asset ref; `status: "text_layout_partial"` with `layoutDegraded: true` means the `-100707` fallback was triggered (the content was written, but the position was not applied).
-- `create-draft` → `{projectId, name, status, draftId, response}`; `edit-task` → `{opened, submitted, task}`; `run-export` → `{projectId, opened, submitted, task, preview, export:{started, result}, elapsedMs}`; `run-create-export` → `{created, …run-export result}`.
-- On failure, `{ok:false, code, message, errCode?, errMsg?}` is printed to stderr and the process exits with a non-zero code.
+# Existing draft: direct edit → open → verify → export
+jianying-blueprint-kit run-export --project-id <id> --operations "$OPS" --directory /abs/out \
+  [--title demo] [--resolution 480P] [--format MP4] [--frame-rate 30] [--outputs video] \
+  [--draft-dir <abs>] [--workspace-dir <abs>] [--drafts-root <abs>] [--app-path <abs>] [--discovery <path>]
+
+# All-in-one: create → direct edit → open → verify → export
+jianying-blueprint-kit run-create-export --name "AI video 01" --operations "$OPS" --directory /abs/out \
+  [--draft-id <id>] [--title demo] [--resolution 480P] [--format MP4] [--frame-rate 30] [--outputs video] \
+  [--workspace-dir <abs>] [--drafts-root <abs>] [--app-path <abs>] [--discovery <path>]
+```
+
+- `edit-task` / `run-export` / `run-create-export` **no longer accept `--prompt`**; missing `--operations`/`--ops-file` fails immediately and never falls back to the built-in Studio Agent.
+- Returns: `edit-task` → `{projectId,draftDir,edit,opened,preview}`; `run-export` → `{projectId,draftDir,edit,opened,preview,export,elapsedMs}`; `run-create-export` → `{created,projectId,draftDir,edit,opened,preview,export,elapsedMs}`; `export` → `{started,result}`; `create-draft` → `{projectId,name,status,draftId,response}`.
+
+### Auxiliary blueprint commands (require a `lyra-cli`-authorized host shell; shadow workspace only)
+
+```bash
+jianying-blueprint-kit prepare --ref local://my-draft [--workspaces ./.blueprint-workspaces] [--seed-video <mp4>]
+jianying-blueprint-kit add-text --ref local://my-draft --text "Title" [--start-ms 0] [--duration-ms 3000] [--size 12] [--color #FFFFFF] [--bold true] [--x 0] [--y 0.32] [--scale 1] [--rotation 0]
+jianying-blueprint-kit import-asset --ref local://my-draft --path ./title-overlay.png
+jianying-blueprint-kit add-image --ref local://my-draft --asset-ref image1 [--start-ms 0] [--duration-ms 3000]
+jianying-blueprint-kit status --ref local://my-draft
+```
 
 ## Library API
 
-### NativeBridgeClient
+### `src/external-workflow.mjs` (recommended)
+
+| Export | Description |
+|---|---|
+| `runDirectCreateEditAndExport(opts)` | Create → direct edit & commit → open → `preview.durationUs>0` check → export; returns `{created,projectId,draftDir,edit,opened,preview,export,elapsedMs}` |
+| `runDirectEditAndExport(opts)` | Existing (closed) draft → direct edit & commit → open → check → export; returns `{projectId,draftDir,edit,opened,preview,export,elapsedMs}` |
+| `runDirectEditTask(opts)` | Edit only; with `openAfter=true` (default) opens draft and returns preview; returns `{projectId,draftDir,edit,opened,preview}` |
+| `editDraftDirect(opts)` | Edit without opening; returns `{projectId,draftDir,session,operations,summary,xml}` |
+| `resolveDraftDirectory({projectId?,draftName?,draftsRoot?,bridge?})` | Resolve draft folder and verify `draft_info.json` |
+| `validateOperations(operations)` / `normalizeExportOptions(exportOptions)` | Validation/normalization (`INVALID_OPERATIONS` / `INVALID_EXPORT_OPTIONS`) |
+| `defaultDraftsRoot()` / `DEFAULT_DRAFTS_ROOT` / `MAX_OPERATIONS` | Defaults/constants |
+
+Common options: `bridge?` (defaults to `new NativeBridgeClient()`), `draftsRoot?` (defaults to `JIANYING_DRAFTS_ROOT` or `~/Movies/.../com.lveditor.draft`), `draftDir?`/`draftName?`, `workspaceDir?`, `runtimeOptions?`, `runtimeFactory?` (test injection), `onProgress?`. `exportOptions` = `{directory (absolute, required), title?, resolution?, format?='MP4', frameRate?, outputs?=['video']}`.
+
+Key error codes: `INVALID_OPERATIONS`, `INVALID_EXPORT_OPTIONS`, `INVALID_PROJECT_ID`, `INVALID_DRAFT_NAME`, `DRAFT_DIRECTORY_INVALID`, `DRAFT_DIRECTORY_UNRESOLVED`, `DRAFT_NOT_FOUND`, `DRAFT_IS_OPEN_IN_EDITOR`, `EMPTY_TIMELINE`; runtime errors below.
+
+### `src/draft-runtime.mjs` (`DraftRuntimeClient` / `VideoEditorGateway`)
+
+| Method / export | Description |
+|---|---|
+| `new DraftRuntimeClient({appPath?, endpoint?, workspaceRoot?, workspaceDir?, gateway?, pollMs?, jobTimeoutMs?, startupTimeoutMs?, logPath?, onDebug?})` | `gateway` injectable for tests/reuse; by default launches a standalone `videoeditor-service` |
+| `start()` / `close()` | Start and wait for health `ready:true, editOperationProtocol:1`; close session/gateway/child/socket |
+| `openDraft({draftDir, workspaceDir?})` | Validate folder, initialize workspace template files, `player/create`, `player/load`, `syncBlueprint`; returns session info + XML |
+| `sync()` / `refreshSession()` / `closeSession()` | Re-sync / destroy+reopen / destroy session |
+| `runCommand(args,{expectedRevision?,timeoutMs?})` / `addVideo({path})` / `addImage({path,startMs?,durationMs?})` / `addText({text,...})` | Embedded Lyra commands and structured operations (commit + readback verification) |
+| `readXml()` / `readTargetXml()` / `getSessionInfo()` | `current_draft.xml` / `target_draft.xml` / `{sessionId,draftDir,draftRef,workspaceDir,revision,baseRevision,segmentCount,needsRefresh}` |
+| `initBlueprintWorkspace(dir)`, `buildOverlayImageXml(...)`, `buildAbsoluteTextXml(...)` | Workspace template and XML fragment builders |
+| `VideoEditorGateway(endpoint,{jobTimeoutMs?,pollMs?,onDebug?})` | Low-level Unix-socket JSONL client: `getHealth()` / `request(domain,operation,params,opts)` / `runEditJob(operation,targetId,params,opts)` / `close()` |
+
+Runtime error codes: `DRAFT_RUNTIME_UNAVAILABLE`, `DRAFT_RUNTIME_ENDPOINT_INVALID`, `DRAFT_RUNTIME_HANDSHAKE_FAILED`, `DRAFT_RUNTIME_HANDSHAKE_TIMEOUT`, `DRAFT_RUNTIME_PROTOCOL_ERROR`, `DRAFT_RUNTIME_DISCONNECTED`, `DRAFT_RUNTIME_TIMEOUT`, `DRAFT_RUNTIME_REQUEST_FAILED`, `DRAFT_RUNTIME_REQUEST_REJECTED`, `DRAFT_RUNTIME_JOB_SUBMIT_FAILED`, `DRAFT_RUNTIME_JOB_FAILED`, `DRAFT_RUNTIME_JOB_RESULT_FAILED`, `DRAFT_RUNTIME_JOB_SUMMARY_FAILED`, `DRAFT_RUNTIME_NOT_READY`, `DRAFT_RUNTIME_UNSUPPORTED`, `DRAFT_SESSION_NOT_OPEN`, `DRAFT_SESSION_UNAVAILABLE`, `DRAFT_DIRECTORY_INVALID`, `DRAFT_NOT_FOUND`, `DRAFT_WORKSPACE_INVALID`, `DRAFT_SYNC_FAILED`, `DRAFT_COMMAND_INVALID`, `DRAFT_COMMAND_FAILED`, `DRAFT_SNAPSHOT_INVALID`, `DRAFT_EDIT_FAILED`, `DRAFT_APPLY_FAILED`, `DRAFT_COMMIT_FAILED`, `DRAFT_RESOURCE_IMPORT_FAILED`, `DRAFT_READBACK_MISMATCH`, `INVALID_OPERATION_PATH`, `INVALID_OPTIONS`.
+
+### `NativeBridgeClient` (`src/native-bridge.mjs`)
+
+Real-draft foundation used by direct workflows; object args, structured results, `BlueprintKitError` errors:
 
 | Method | Description |
 |---|---|
-| `createDraft({name, draftId?})` | Create a draft and return its `projectId` |
-| `openDraft({projectId, confirmSwitch?})` | Open a draft and wait until it is ready; pass `confirmSwitch: true` if the editor already has another draft open |
-| `getEditorState()` / `getPreviewState({projectId?})` | Read the editor state and preview information; `durationUs <= 0` is treated as an empty timeline |
-| `submitEditTask({projectId, prompt, channel: 'studio', attachmentPaths?})` | Submit a Studio edit task; session parameters are queried automatically from `/editor/agent/sessions` when omitted |
-| `waitForEditTask({taskId, timeoutMs, pollMs})` | Poll the task until it reaches a terminal state; failure / cancellation / timeout each throw their corresponding error code |
-| `startExport({projectId, directory, title?, resolution?, format?, frameRate?, outputs?})` | Trigger `start_export`, poll `export_status`, and verify the output file |
-| `runEditAndExport({projectId, prompt, exportOptions})` | Chain: open → edit → poll → preview check → export |
-| `runCreateEditAndExport({name, prompt, exportOptions})` | Chain: create draft → the full flow above |
+| `createDraft({name,draftId?,timeoutMs?})` | `POST /editor/project/create`; returns `{projectId,name,status,draftId,response}` without opening |
+| `openDraft({projectId,confirmSwitch?,timeoutMs?,pollMs?})` | Open/switch draft; `PROJECT_SWITCH_REQUIRED` if another draft is open and `confirmSwitch` is false |
+| `getEditorState()` / `listProjects({pageSize?,cursor?,query?})` | `/editor/state` / `/editor/projects/query` |
+| `getPreviewState({projectId?})` | Preview info; `PROJECT_NOT_OPEN` if not ready/mismatched |
+| `startExport({projectId,directory,title?,resolution?,format?,frameRate?,outputs?,requestId?,wait?,pollMs?,timeoutMs?,allowEmptyTimeline?})` | Checks `preview.durationUs>0` (`EMPTY_TIMELINE`), calls `start_export`, polls `export_status`; returns `{started,result}` |
+| **Legacy built-in Studio Agent (not for new code; not called by MCP/CLI)** | `submitEditTask` / `getEditTask` / `waitForEditTask` / `runEditAndExport` / `runCreateEditAndExport` (prompt via `/editor/task`, consumes built-in agent credits/model) kept for old callers |
 
-Export options: `resolution` ∈ `original | 480P | 720P | 1080P | 2K | 4K | 8K`; `format` ∈ `MP4 | MOV`; `frameRate` ∈ `23.976 | 23.98 | 24 | 25 | 29.97 | 30 | 50 | 59.94 | 60 | 120`; `outputs` is a non-empty subset of `video | audio | gif | subtitle`; `directory` must be an absolute path.
+Export options: `resolution` ∈ `original|480P|720P|1080P|2K|4K|8K`; `format` ∈ `MP4|MOV`; `frameRate` ∈ `23.976|23.98|24|25|29.97|30|50|59.94|60|120`; `outputs` ∈ `video|audio|gif|subtitle` non-empty unique subset; `directory` absolute; `title` ≤180 chars without `<>:"/\|?*` or leading/trailing dot/space.
 
-<details>
-<summary><strong>Step-by-step example</strong></summary>
+### `BlueprintKit` (auxiliary shadow layer)
 
 ```js
-import { NativeBridgeClient } from './src/native-bridge.mjs';
-
-const bridge = new NativeBridgeClient({ pollMs: 2000, timeoutMs: 600000 });
-
-const created = await bridge.createDraft({ name: '我的AI成片' });
-await bridge.openDraft({ projectId: created.projectId, confirmSwitch: false });
-
-const submitted = await bridge.submitEditTask({
-  projectId: created.projectId,
-  prompt: '把 /abs/main.mp4 加到主轨，把 /abs/title.png 叠加到副轨 0-3000ms。',
-});
-await bridge.waitForEditTask({ taskId: submitted.taskId, timeoutMs: 30 * 60 * 1000, pollMs: 3000 });
-
-const preview = await bridge.getPreviewState({ projectId: created.projectId });
-const exported = await bridge.startExport({
-  projectId: created.projectId,
-  directory: '/abs/out',
-  title: 'demo',
-  resolution: '480P',
-  format: 'MP4',
-  frameRate: 30,
-  outputs: ['video'],
-});
-```
-
-</details>
-
-### BlueprintKit
-
-```js
-import { BlueprintKit, LocalLyraExecutor } from './src/blueprint-kit.mjs';
-
-// Run only in a host shell authorized for lyra-cli
-const kit = new BlueprintKit({
-  ref: 'local://my-draft',
-  workspacesRoot: './.blueprint-workspaces',
-  executor: new LocalLyraExecutor({ cwd: process.cwd() }),
-  seedVideoPath: './assets/seed.mp4', // optional; if omitted, ffmpeg generates a 3s 1080×1920 placeholder main track
-});
-
-const text = await kit.addText({ text: '标题文案', startMs: 0, durationMs: 3000, size: 12, color: '#FFFFFF' });
+import { BlueprintKit, LocalLyraExecutor } from 'jianying-blueprint-kit';
+const kit = new BlueprintKit({ ref: 'local://my-draft', workspacesRoot: './.blueprint-workspaces', executor: new LocalLyraExecutor({ cwd: process.cwd() }), seedVideoPath: './assets/seed.mp4' });
+const text = await kit.addText({ text: 'Title copy', startMs: 0, durationMs: 3000, size: 12, color: '#FFFFFF' });
 const imported = await kit.importAsset('./title-overlay.png');
 const image = await kit.addImage({ assetRef: imported.assetId, startMs: 0, durationMs: 3000 });
 const readback = await kit.readNative('local://my-draft');
 ```
 
-### Common error codes
-
-- **Draft creation / opening**: `INVALID_DRAFT_NAME`, `INVALID_DRAFT_ID`, `DRAFT_CREATE_FAILED`, `INVALID_PROJECT_ID`, `PROJECT_SWITCH_REQUIRED`, `DRAFT_OPEN_FAILED`, `DRAFT_OPEN_TIMEOUT`
-- **Edit tasks**: `INVALID_PROMPT`, `EDIT_AGENT_UNAVAILABLE`, `EDIT_AGENT_CHANNEL_MISMATCH`, `EDIT_SESSION_UNAVAILABLE`, `EDIT_TASK_SUBMIT_INVALID`, `EDIT_TASK_FAILED`, `EDIT_TASK_CANCELLED`, `EDIT_TASK_TIMEOUT`
-- **Preview / export**: `PROJECT_NOT_OPEN`, `EMPTY_TIMELINE`, `INVALID_EXPORT_OPTIONS`, `EXPORT_DIRECTORY_UNAVAILABLE`, `EXPORT_START_INVALID`, `EXPORT_JOB_MISMATCH`, `EXPORT_TIMEOUT`, `EXPORT_FILE_INVALID`
-- **Blueprint layer**: `MAIN_TRACK_MISSING_UNRECOVERABLE` (tracks exist but the main track is missing; not repaired automatically)
-
-## Known Limitations and Verified Boundaries
-
-- **Shadow storage limitation**: content written by `BlueprintKit` through `lyra-cli` only lands in `<hub draft>/.agent/w/<ref>/draft_info.json`, which the JianYing UI cannot see and which cannot be used directly for export; real writes must go through the Studio editing channel of the native bridge.
-- **`lyra-cli` authorization check**: running `lyra-cli` directly in a normal terminal returns `-100015 unauthorized host process`; native-bridge commands are not subject to this restriction.
-- **Empty-timeline guard**: when the timeline is empty, native export fails with `409 window_not_ready`; by default the kernel intercepts this earlier as `EMPTY_TIMELINE` when `preview.durationUs <= 0`.
-- **Drafts with no tracks**: blueprint v2 cannot operate directly on empty `<tracks>`; `ensureReady()` automatically seeds a placeholder main track.
-- **Text layout degradation**: semantic layout triggers `-100707 static-layout` in headless mode; the default absolute-layout template avoids this error, but native readback normalizes the coordinates to a centered anchor + percentage offset (e.g. `y=0.32` → `offset_y="16%"`), so do not make hard assertions on pixel coordinates.
-- **Recommended styling approach**: prefer transparent PNG overlays for titles and styled text (see `examples/make_title_overlay.py`, which requires Pillow).
-- **Platform scope**: so far only tested on macOS + JianYing Pro 12.0.0 (build 13700).
-
-<details>
-<summary><strong>Verified export record</strong></summary>
-
-- Through the native `/editor/task` (`channel: "studio"`), a real MP4 was added to the main track of an open draft and a transparent PNG was overlaid on a secondary track from 0 to 3000 ms; `preview.durationUs` changed from `0` to `4200000`.
-- Running `node src/cli.mjs export --resolution 480P --format MP4 --frame-rate 30` finished with `exit 0` in **6.72s**.
-- Output video: `854×480` H.264 + AAC, 30fps, duration `4.2s`, size `1,761,666 B`. Verification artifacts are not distributed with the repository.
-
-</details>
+Guardrails: `sync --include-tracks` first, zero-track main seed, `MAIN_TRACK_MISSING_UNRECOVERABLE`, workspace isolation per ref, `err_code===0` + read-only readback, assertions by decoded text/ref/count, `-100707` readback with `text_layout_partial`+`layoutDegraded:true`. **Requires a host shell authorized for `lyra-cli`; writes shadow storage only, never visible in JianYing UI.**
 
 ## Using as an MCP Server (Cursor / Claude Desktop)
 
-`jianying-mcp` is a standard **MCP stdio Server** built purely on Node.js built-in modules (JSON-RPC 2.0, newline-delimited messages). It adds no third-party dependencies and does not change `NativeBridgeClient` core logic. It exposes only 5 stable real-draft tools and intentionally **does not expose** the shadow-only BlueprintKit / `lyra-cli` tools (`prepare`, `add-text`, `add-image`, etc. remain available through the CLI or Node API in an authorized shell).
+`jianying-mcp` (`src/mcp.mjs`, package `bin.jianying-mcp`) is a zero-third-party-dependency JSON-RPC 2.0 stdio server (newline-delimited messages); stdout carries only valid JSON-RPC, debug logs go to stderr when `JIANYING_MCP_DEBUG=1`. Supports `initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call`.
 
-- Supported methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`
-- Transport: `stdin` receives JSON-RPC 2.0 requests (one per line); `stdout` outputs **only valid JSON-RPC messages**; debug logs go to `stderr` only when `JIANYING_MCP_DEBUG=1`
-- Tool errors: validation failures and `BlueprintKitError` are returned as tool results:
-  `{ "isError": true, "content": [{ "type": "text", "text": "{\"ok\":false,\"code\":\"…\",\"message\":\"…\"}" }] }`
-  The process never crashes; successful results are `content[0].text` JSON strings containing `{"ok":true,...}`
-- Runtime prerequisites: macOS + JianYing Pro running (`GET /editor/state` reports ready with `editorAgentSupport.channel === "studio"`); the MCP client can start while JianYing is closed, because the native bridge is accessed only on tool calls
+### Tools (5 real-draft tools)
 
-### 1. Install the `jianying-mcp` command
+| Tool | Purpose | Required | Optional |
+|---|---|---|---|
+| `jianying_create_draft` | Create an empty draft (not opened, no built-in agent) | `name` | `draftId`, `timeoutMs` |
+| `jianying_get_preview_state` | Read current state and `preview.durationUs` | — | `projectId` (must match currently open/ready project) |
+| `jianying_edit_task` | **Direct external-agent edit** of an existing draft: structured `operations` committed by the native `videoeditor-service` runtime; target must be closed; optionally opens it and returns preview | `projectId`, `operations` | `openAfter` (default true) |
+| `jianying_export` | Verify non-empty timeline, then export the currently open draft and poll completion | `projectId`, `directory` | `title`, `resolution`, `format`, `frameRate`, `outputs`, `timeoutMs`, `pollMs` |
+| `jianying_run_create_edit_and_export` | Create → native runtime direct edit/commit → open → verify `durationUs>0` → export and poll | `name`, `operations`, `directory` | `draftId`, `title`, `resolution`, `format`, `frameRate`, `outputs` |
 
-```bash
-cd /absolute/path/to/JianYing-agent-CLI
+`operations` JSON Schema: `type:"array", minItems:1, maxItems:50`, `items.oneOf` with three object shapes (all `additionalProperties:false`):
+- `{"type":"add_video","path":"/abs/main.mp4"}`
+- `{"type":"add_image","path":"/abs/title.png","startMs":0,"durationMs":3000}` (`startMs`/`durationMs` optional)
+- `{"type":"add_text","text":"Title","startMs":0,"durationMs":3000,"size":12,"color":"#FFFFFF","bold":true,"x":0,"y":0.32,"scale":1,"rotation":0}` (all except `text` optional)
 
-# Option A (recommended): install globally from the repo (installs both jianying-blueprint-kit and jianying-mcp)
-npm install -g .
-which jianying-mcp          # note the absolute path; use it as `command` below
+Results: success `content[0].text` is `{"ok":true,...}` JSON; failure `isError:true` with `{"ok":false,"code":"...","message":"..."}`. Argument validation errors are `INVALID_ARGUMENTS`; runtime/business errors keep their codes (`DRAFT_IS_OPEN_IN_EDITOR`, `EMPTY_TIMELINE`, `DRAFT_COMMAND_FAILED`, `DRAFT_RUNTIME_UNAVAILABLE`, `INVALID_EXPORT_OPTIONS`, ...).
 
-# Option B: no global install — run the repo's src/mcp.mjs with node (see the alternative JSON below)
-```
-
-> **Use absolute paths**: GUI clients such as Cursor / Claude Desktop may not inherit your terminal `PATH` or `$TMPDIR`. Use the full path printed by `which jianying-mcp` as `command`, and set `JIANYING_NATIVE_BRIDGE_DISCOVERY` explicitly to JianYing's discovery file (`$TMPDIR/infinite-canvas-native-bridge.json` by default, created while JianYing is running).
-
-### 2. Copy-paste `mcpServers` JSON
-
-After installing `jianying-mcp` globally, add this to your client configuration and replace `command` with the absolute path from `which jianying-mcp`:
+### MCP client configuration
 
 ```json
 {
   "mcpServers": {
     "jianying": {
-      "command": "/absolute/path/to/jianying-mcp",
+      "command": "jianying-mcp",
       "args": [],
       "env": {
-        "JIANYING_NATIVE_BRIDGE_DISCOVERY": "/absolute/path/to/infinite-canvas-native-bridge.json"
+        "JIANYING_NATIVE_BRIDGE_DISCOVERY": "/Users/<you>/Library/Caches/.../infinite-canvas-native-bridge.json",
+        "JIANYING_DRAFTS_ROOT": "/Users/<you>/Movies/JianyingPro/User Data/Projects/com.lveditor.draft"
       }
     }
   }
 }
 ```
 
-Alternative without a global install (find `which node` for the node path):
+Use the absolute path from `which jianying-mcp`, or in a dev checkout `"command":"/abs/node","args":["/abs/repo/src/mcp.mjs"]`. `JIANYING_NATIVE_BRIDGE_DISCOVERY` defaults to `$TMPDIR/infinite-canvas-native-bridge.json`; setting it explicitly is recommended.
+
+### Example calls (`tools/call`)
 
 ```json
-{
-  "mcpServers": {
-    "jianying": {
-      "command": "/absolute/path/to/node",
-      "args": ["/absolute/path/to/JianYing-agent-CLI/src/mcp.mjs"],
-      "env": {
-        "JIANYING_NATIVE_BRIDGE_DISCOVERY": "/absolute/path/to/infinite-canvas-native-bridge.json"
-      }
-    }
-  }
-}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"jianying_edit_task","arguments":{"projectId":"<closed-project-id>","operations":[{"type":"add_video","path":"/abs/main.mp4"},{"type":"add_text","text":"Title copy","durationMs":3000}],"openAfter":true}}}
 ```
 
-- **`JIANYING_NATIVE_BRIDGE_DISCOVERY` is optional**: it defaults to `$TMPDIR/infinite-canvas-native-bridge.json`. If your GUI-launched MCP client cannot find the discovery file (`NATIVE_BRIDGE_UNAVAILABLE`), check the path generated by JianYing and set it explicitly. The file holds a localhost port and token — never share or commit it.
-- **Cursor**: `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (project); alternatively Settings → MCP → Add new MCP server → stdio and fill in the same command / args / env.
-- **Claude Desktop (macOS)**: edit `~/Library/Application Support/Claude/claude_desktop_config.json`, merge the `mcpServers` entry above, then fully quit and restart Claude Desktop.
-- Restart/reload the MCP client after editing config; five `jianying_*` tools should appear.
-
-### 3. Exposed tools (5)
-
-| Tool | Purpose | Required arguments | Optional arguments |
-|---|---|---|---|
-| `jianying_create_draft` | Create an empty draft (without opening it); returns `projectId` | `name` | `draftId`, `timeoutMs` |
-| `jianying_get_preview_state` | Read current editor state and `preview.durationUs` (0 = empty timeline) | — | `projectId` |
-| `jianying_edit_task` | Open the draft, submit a native Studio edit task, poll until terminal; returns `{opened, submitted, task}` | `projectId`, `prompt` | `channel` (enum only `"studio"`, default studio), `confirmSwitch`, `attachmentPaths`, `timeoutMs` (default 30 min), `pollMs` |
-| `jianying_export` | Verify `preview.durationUs > 0`, then native `start_export` and `export_status` polling; returns `{started, result}` | `projectId`, `directory` (**absolute path starting with `/`**) | `title`, `resolution` (`original`/`480P`/`720P`/`1080P`/`2K`/`4K`/`8K`), `format` (`MP4`/`MOV`, default `MP4`), `frameRate` (`23.976`/`23.98`/`24`/`25`/`29.97`/`30`/`50`/`59.94`/`60`/`120`), `outputs` (non-empty unique subset of `video`/`audio`/`gif`/`subtitle`, default `["video"]`), `timeoutMs`, `pollMs` |
-| `jianying_run_create_edit_and_export` | One-stop: create → open → Studio edit → poll → verify `durationUs > 0` → export MP4 → poll completion; returns `{created, projectId, opened, submitted, task, preview, export, elapsedMs}` | `name`, `prompt`, `directory` (absolute) | `draftId`, `channel` (only `studio`), `confirmSwitch`, `attachmentPaths`, `title`, `resolution`, `format`, `frameRate`, `outputs`, `editTimeoutMs`, `exportTimeoutMs`, `pollMs` |
-
-Every tool's `inputSchema` has bilingual descriptions, `required`, enum values, absolute-path `pattern: "^/"`, and `additionalProperties: false`. The server validates arguments independently of client-side schema validation and returns `code: "INVALID_ARGUMENTS"` on failure. Common business codes include `EMPTY_TIMELINE`, `PROJECT_NOT_OPEN`, `EDIT_TASK_FAILED`, `EDIT_TASK_TIMEOUT`, `DRAFT_CREATE_FAILED`, `DRAFT_OPEN_TIMEOUT`, `EXPORT_TIMEOUT`, `EXPORT_FILE_INVALID`.
-
-Example prompt to an MCP client:
-
-> Use `jianying_run_create_edit_and_export` to create a draft named "AI Export", add `/abs/main.mp4` to the main track, overlay `/abs/title.png` (transparent PNG title) on a second track for 0–3000ms, and export to `/abs/out` at 480P, MP4, 30fps.
-
-### 4. Self-check without a client
-
-```bash
-# Start the server and send initialize + initialized notification + tools/list; every stdout line must be valid JSON-RPC
-printf '%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"cli-check","version":"1.0"}}}' \
-  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jianying-mcp
+```json
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"jianying_run_create_edit_and_export","arguments":{"name":"AI video 01","operations":[{"type":"add_video","path":"/abs/main.mp4"},{"type":"add_image","path":"/abs/title.png","startMs":0,"durationMs":3000}],"directory":"/abs/out","resolution":"480P","format":"MP4","frameRate":30,"outputs":["video"]}}}
 ```
 
-## Integrating with Other AI Agents
+Runtime prerequisites: macOS + JianYing installed; for editing/export (everything except `create_draft`) JianYing must be running with `/editor/state` `ready:true`. Direct editing launches its own standalone `videoeditor-service` and closes it afterwards; no manual service startup is needed.
 
-- **MCP-capable clients (Cursor / Claude Desktop, etc.)**: configure `jianying-mcp` as described in "Using as an MCP Server" above to expose the 5 native-draft tools in conversation.
-- **CLI / code agents**: read [`SKILL.md`](SKILL.md) (full operating manual, error codes, and verified pitfalls) and [`AGENTS.md`](AGENTS.md) (entry instructions).
-- `npm pack --pack-destination dist` generates a `.tgz` package for quick installation in other AI environments (current version `0.3.0`).
+## Known Limitations and Verified Boundaries
+
+1. **Private internal protocol (version-sensitive)**: socket naming, handshake fields and `edit` operation names are verified against JianYing 12.0.0 build 13700 and may change in app updates. The protocol is isolated in `src/draft-runtime.mjs`; mismatches raise `DRAFT_RUNTIME_*` errors and never silently fall back to the built-in Agent.
+2. **Target draft must be closed while editing**: the standalone service writes canonical `draft_info.json` (an open app holds `.locked` and may overwrite). The workflow requires the target to be closed (`DRAFT_IS_OPEN_IN_EDITOR` otherwise), commits first and then opens it with `openDraft({confirmSwitch:true})`, which switches away from whatever draft is currently open. Use the create-new-draft workflow or confirm before switching an existing user draft.
+3. **Media paths**: `add_video`/`add_image` reference absolute source paths directly, do not copy them into the draft folder, and skip the host's `hge` media preparation. Export works while source paths remain valid; moving/deleting sources leaves offline media. Future versions may add asset archiving/import.
+4. **Text normalization**: the absolute-layout template avoids `-100707`, but native readback normalizes to `align-self/justify-self="center"` and `offset_y="16%"` (`y=0.32`). Assert decoded text, not pixels. Full-canvas transparent PNG overlays are the most reliable title/typography route.
+5. **Empty timeline**: `preview.durationUs<=0` is blocked before `start_export` with `EMPTY_TIMELINE` (native empty timeline returns 409 `window_not_ready` / a dialog).
+6. **BlueprintKit shadow storage**: `lyra-cli` writes only `<hub draft>/.agent/w/<ref>/draft_info.json`, invisible to the JianYing UI and unusable for export. Real persistence goes through `DraftRuntimeClient`/`runDirect*`.
+7. **Standalone service and cleanup**: each `DraftRuntimeClient` launches its own service (not the host's service socket); `close()` destroys sessions and terminates the child. Default log `$TMPDIR/jianying-blueprint-kit-videoeditor-<pid>.log`. Do not delete test drafts without confirmation.
+8. **Platform**: macOS only (depends on the Bun/native addon paths inside the JianYing app bundle).
 
 ## Tests
 
 ```bash
-npm test   # node --test test/blueprint-kit.test.mjs test/mcp.test.mjs (all 43 tests pass)
+npm test   # node --test test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs
+# 63 tests pass (JianYing does not need to be running)
 ```
 
-- `test/blueprint-kit.test.mjs` (26 tests): `FakeExecutor` simulates `lyra-cli` envelopes (exit code vs `err_code`, untrustworthy `actual_state_persisted`, etc.) and fake fetch simulates native-bridge HTTP, covering `createDraft`, `openDraft`, `submitEditTask`, `waitForEditTask`, `getPreviewState`, `startExport`, `runEditAndExport`, `runCreateEditAndExport`, and empty-timeline interception.
-- `test/mcp.test.mjs` (17 tests): MCP handler protocol tests (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, validation failures, `BlueprintKitError` → `isError: true`, JSON-RPC errors and batches) plus in-memory `runStdioServer` and real child-process stdio round-trip tests (every stdout line is valid JSON-RPC 2.0, clean exit on EOF, no crash). No JianYing instance is needed.
+- `test/blueprint-kit.test.mjs` (26): `FakeExecutor` simulates `lyra-cli` envelopes and fake fetch simulates native-bridge HTTP, covering `BlueprintKit`, base/legacy `NativeBridgeClient` methods, `startExport`, empty-timeline interception, etc.
+- `test/draft-runtime.test.mjs` (8): workspace template/XML builders; `VideoEditorGateway` against a fake Unix-socket service for lane handshakes, job submit/summary/result/ack protocol, failures/timeouts/connection errors; `DraftRuntimeClient` against an in-memory gateway covering open/sync, `addVideo`+`addImage`+`addText` commit/readback, `refreshSession`, errors/validation.
+- `test/external-workflow.test.mjs` (10): operations/exportOptions validation, draft directory resolution (paged projectId / traversal guard), open-draft rejection, ordered application and runtime close, `openAfter` branches, edit+open+preview+export pipeline, empty timeline/invalid export pre-checks, create→edit→open→export.
+- `test/mcp.test.mjs` (19): MCP protocol (`initialize`/notifications/ping/tools list full schema/tools call), direct edit runtime injection tests (no built-in agent calls), `INVALID_ARGUMENTS` validation, runtime error propagation, JSON-RPC batch/errors, in-memory and real child-process stdio round trips.
 
 ## Project Structure
 
 ```text
 assets/hero-banner.jpg         Banner image at the top of the repository
-src/native-bridge.mjs          Native-bridge kernel: draft creation, Studio edit tasks, preview checks, export
-src/blueprint-kit.mjs          Blueprint state machine, XML / Selection fragment construction, guardrails
+src/draft-runtime.mjs          DraftRuntimeClient / VideoEditorGateway / workspace template & XML builders
+src/external-workflow.mjs      Direct edit + open + export orchestration; operations validation; draft dir resolution
+src/native-bridge.mjs          Native bridge: create/open/switch, preview, listProjects, export; legacy built-in Agent methods
+src/blueprint-kit.mjs          Blueprint state machine, XML/Selection builders and guardrails (shadow auxiliary layer)
 src/index.mjs                  Unified package entry point
-src/cli.mjs                    Thin CLI wrapper (jianying-blueprint-kit)
-src/mcp.mjs                    Standard MCP stdio server (jianying-mcp; zero-dependency JSON-RPC 2.0; 5 NativeBridgeClient tools)
+src/cli.mjs                    Thin CLI wrapper (direct edit commands; no --prompt)
+src/mcp.mjs                    Standard MCP stdio server (jianying-mcp; 5 real-draft tools; zero dependencies)
 src/errors.mjs                 BlueprintKitError definition
 test/blueprint-kit.test.mjs    26 kernel unit tests (NativeBridgeClient / BlueprintKit)
-test/mcp.test.mjs              17 MCP protocol, tool, validation and stdio round-trip tests
+test/draft-runtime.test.mjs    8 direct runtime/gateway/client tests
+test/external-workflow.test.mjs 10 external workflow tests
+test/mcp.test.mjs              19 MCP protocol, tools, validation and stdio round-trip tests
 examples/                      Transparent PNG title overlay generator and sample
 SKILL.md / AGENTS.md           Operating manual and entry instructions for AI agents
+README.md / README_EN.md       Chinese / English reference
 ```
 
 ## License

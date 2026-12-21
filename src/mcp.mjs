@@ -9,9 +9,10 @@ import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BlueprintKitError } from './errors.mjs';
 import { NativeBridgeClient } from './native-bridge.mjs';
+import { validateOperations, runDirectEditTask, runDirectCreateEditAndExport } from './external-workflow.mjs';
 
 export const SERVER_NAME = 'jianying-mcp';
-export const SERVER_VERSION = '0.3.0';
+export const SERVER_VERSION = '0.4.0';
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
 export const EXPORT_RESOLUTIONS = ['original', '480P', '720P', '1080P', '2K', '4K', '8K'];
@@ -20,15 +21,16 @@ export const EXPORT_FRAME_RATES = [23.976, 23.98, 24, 25, 29.97, 30, 50, 59.94, 
 export const EXPORT_OUTPUTS = ['video', 'audio', 'gif', 'subtitle'];
 
 const SERVER_INSTRUCTIONS = [
-  'JianYing Agent CLI native-bridge MCP server (macOS + JianYing Pro 12 running).',
-  'Exposes only real-draft tools backed by NativeBridgeClient: jianying_create_draft,',
-  'jianying_get_preview_state, jianying_edit_task, jianying_export, jianying_run_create_edit_and_export.',
+  'JianYing Agent CLI MCP server (macOS + JianYing Pro 12 running).',
+  'Tools operate on real JianYing drafts: jianying_create_draft, jianying_get_preview_state, jianying_edit_task,',
+  'jianying_export, jianying_run_create_edit_and_export.',
+  'Editing is done by YOUR agent: jianying_edit_task / jianying_run_create_edit_and_export apply structured operations',
+  '(add_video, add_image, add_text) directly through the local native videoeditor-service runtime. They do NOT call',
+  'POST /editor/task or the built-in Studio Agent and consume no JianYing agent credits or LLM quota.',
+  'Direct editing requires the target draft to be closed in the editor; the workflow opens it afterwards for preview/export.',
   'All tool results are JSON text content: {ok:true,...} on success, or isError:true with {ok:false,code,message}.',
   'All file and output directory paths must be absolute. BlueprintKit/lyra-cli shadow tools are intentionally not exposed.',
 ].join(' ');
-
-const TOOL_NAME_PREFIX = 'jianying_';
-const CHANNELS = ['studio'];
 
 function s(description, extra = {}) {
   return { description, ...extra };
@@ -36,10 +38,64 @@ function s(description, extra = {}) {
 
 const PROJECT_ID_SCHEMA = s('剪映草稿 projectId（由 jianying_create_draft 或编辑器列表返回的字符串）。 / JianYing draft projectId string returned by jianying_create_draft or the editor project list.', { type: 'string', minLength: 1 });
 const DIRECTORY_SCHEMA = s('导出目录的绝对路径（必须 / 开头，自动创建）。 / Absolute output directory path (must start with "/"; created if missing).', { type: 'string', minLength: 1, pattern: '^/' });
-const PROMPT_SCHEMA = s('给 Studio 编辑 Agent 的自然语言编辑指令，描述要添加/修改的素材、轨道、时长与位置。 / Natural-language editing instruction for the native Studio editing agent.', { type: 'string', minLength: 1 });
-const CHANNEL_SCHEMA = s('原生编辑 Agent 通道。仅支持 studio（默认）。 / Native editing agent channel; only "studio" is supported (default).', { type: 'string', enum: CHANNELS, default: 'studio' });
-const CONFIRM_SWITCH_SCHEMA = s('编辑器已打开其它草稿时，是否允许切换到目标草稿（/editor/project/switch confirmed:true）。 / Whether to switch away from another open project (default false).', { type: 'boolean', default: false });
-const ATTACHMENT_PATHS_SCHEMA = s('可选：随任务附带的参考文件路径数组。 / Optional reference file paths to attach to the edit task.', { type: 'array', items: { type: 'string', minLength: 1 }, default: [] });
+const ABS_FILE_SCHEMA = s('已存在文件的绝对路径（必须 / 开头）。 / Absolute path to an existing file (must start with "/").', { type: 'string', minLength: 1, pattern: '^/' });
+const OPEN_AFTER_SCHEMA = s('编辑落盘后是否在剪映中打开该草稿并返回 preview 状态（默认 true）。 / Whether to open the edited draft in JianYing after committing, returning its preview state (default true).', { type: 'boolean', default: true });
+const START_MS_SCHEMA = s('起始时间（毫秒，≥0，默认 0）。 / Start time in milliseconds (>=0, default 0).', { type: 'integer', minimum: 0, default: 0 });
+const DURATION_MS_SCHEMA = s('持续时长（毫秒，>0，默认 3000）。 / Duration in milliseconds (>0, default 3000).', { type: 'integer', minimum: 1, default: 3000 });
+const OPERATION_SCHEMA = {
+  type: 'object',
+  description: '单个结构化编辑操作，由外部 Agent 直接交给原生 videoeditor-service 运行时执行（不调用剪映内置 Studio Agent）。 / One structured edit operation executed directly by our native videoeditor-service runtime (no built-in Studio Agent).',
+  oneOf: [
+    {
+      type: 'object',
+      description: '添加完整视频到主轨。 / Append a full source video to the main track.',
+      properties: {
+        type: { type: 'string', const: 'add_video', description: '操作类型：add_video。 / Operation type: add_video.' },
+        path: ABS_FILE_SCHEMA,
+      },
+      required: ['type', 'path'],
+      additionalProperties: false,
+    },
+    {
+      type: 'object',
+      description: '将图片/透明 PNG 叠加到 multi 轨（透明标题建议使用整画布 PNG，如 1080×1920）。 / Overlay an image or transparent PNG on the multi track (use a full-canvas transparent PNG such as 1080×1920 for titles).',
+      properties: {
+        type: { type: 'string', const: 'add_image', description: '操作类型：add_image。 / Operation type: add_image.' },
+        path: ABS_FILE_SCHEMA,
+        startMs: START_MS_SCHEMA,
+        durationMs: DURATION_MS_SCHEMA,
+      },
+      required: ['type', 'path'],
+      additionalProperties: false,
+    },
+    {
+      type: 'object',
+      description: '用绝对布局写入文字，避开 -100707 static-layout；原生会把定位归一化（如 y=0.32 → offset_y=16%）。 / Add text using the absolute-layout template that avoids -100707 static-layout; native readback normalizes placement (e.g. y=0.32 → offset_y=16%).',
+      properties: {
+        type: { type: 'string', const: 'add_text', description: '操作类型：add_text。 / Operation type: add_text.' },
+        text: s('文字内容（非空字符串）。 / Text content (non-empty string).', { type: 'string', minLength: 1 }),
+        startMs: START_MS_SCHEMA,
+        durationMs: DURATION_MS_SCHEMA,
+        size: s('字号（可选，默认 12）。 / Font size (optional, default 12).', { type: 'number', exclusiveMinimum: 0, default: 12 }),
+        color: s('颜色（#RRGGBB，可选，默认 #FFFFFF）。 / Color hex string (optional, default #FFFFFF).', { type: 'string', minLength: 1, default: '#FFFFFF' }),
+        bold: s('是否加粗（可选，默认 true）。 / Bold flag (optional, default true).', { type: 'boolean', default: true }),
+        x: s('绝对布局 x（可选，默认 0）。 / Absolute-layout x (optional, default 0).', { type: 'number', default: 0 }),
+        y: s('绝对布局 y（可选，默认 0.32；原生归一化为 offset_y 百分比）。 / Absolute-layout y (optional, default 0.32; normalized to percent offset_y).', { type: 'number', default: 0.32 }),
+        scale: s('缩放（可选，默认 1）。 / Scale (optional, default 1).', { type: 'number', exclusiveMinimum: 0, default: 1 }),
+        rotation: s('旋转角（可选，默认 0）。 / Rotation in degrees (optional, default 0).', { type: 'number', default: 0 }),
+      },
+      required: ['type', 'text'],
+      additionalProperties: false,
+    },
+  ],
+};
+const OPERATIONS_SCHEMA = {
+  type: 'array',
+  description: '按顺序执行的结构化编辑操作（1–50 项）：add_video 添加主轨视频、add_image 叠加透明 PNG 贴图、add_text 写入绝对布局文字。 / Ordered structured edit operations (1–50 items): add_video (main track video), add_image (transparent PNG overlay), add_text (absolute-layout text).',
+  items: OPERATION_SCHEMA,
+  minItems: 1,
+  maxItems: 50,
+};
 const EXPORT_COMMON_PROPERTIES = {
   title: s('导出文件名（不含扩展名，≤180 字符，不能含 <>:"/\\|?* 或首尾点/空格）。 / Export title without extension (<=180 chars; no <>:"/\\|?*).', { type: 'string', minLength: 1, maxLength: 180 }),
   resolution: s('导出分辨率。 / Export resolution.', { type: 'string', enum: EXPORT_RESOLUTIONS }),
@@ -119,8 +175,20 @@ function requireAbsolutePath(args, key) {
   return value;
 }
 
-function readChannel(args) {
-  return optionalEnum(args, 'channel', CHANNELS) ?? 'studio';
+function normalizeOperationsArgument(value) {
+  try {
+    return validateOperations(value);
+  } catch (error) {
+    if (error instanceof BlueprintKitError && error.code === 'INVALID_OPERATIONS') throw invalidArguments(error.message);
+    throw error;
+  }
+}
+
+function mapToolArgumentError(error) {
+  if (error instanceof BlueprintKitError && ['INVALID_OPERATIONS', 'INVALID_EXPORT_OPTIONS', 'INVALID_DRAFT_NAME', 'INVALID_DRAFT_ID', 'INVALID_PROJECT_ID', 'INVALID_OPTIONS', 'DRAFT_DIRECTORY_INVALID'].includes(error.code)) {
+    return invalidArguments(error.message);
+  }
+  return error;
 }
 
 function readExportOptions(args) {
@@ -141,7 +209,7 @@ function readExportOptions(args) {
 export const TOOL_DEFINITIONS = [
   {
     name: 'jianying_create_draft',
-    description: '新建一个空的剪映草稿（不打开编辑器），返回 projectId。 / Create a new empty JianYing draft via the native bridge (POST /editor/project/create) without opening it; returns {projectId, name, status, draftId}. Use jianying_edit_task or jianying_run_create_edit_and_export next. Requires macOS and a running JianYing Pro app.',
+    description: '新建一个空的剪映草稿（不打开编辑器），返回 projectId。后续用 jianying_edit_task（传入 operations）由你的 Agent 直接编辑，避免使用内置 Studio Agent。 / Create a new empty JianYing draft via the native bridge (POST /editor/project/create) without opening it; returns {projectId, name, status, draftId}. Use jianying_edit_task with structured operations next; this does not invoke the built-in Studio Agent. Requires macOS and a running JianYing Pro app.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -180,35 +248,32 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'jianying_edit_task',
-    description: '打开草稿并通过原生 Studio 编辑 Agent 执行自然语言编辑任务，轮询任务直到完成或失败（落盘到剪映编辑器真实可见的草稿）。 / Open the draft, submit a native Studio edit task (POST /editor/task, channel=studio) and poll GET /editor/task until terminal. Writes to the real app draft visible to the editor and export. Returns {opened, submitted, task}.',
+    description: '【外部 Agent 直接编辑；不调用剪映内置 Studio Agent，不消耗 Agent 积分/模型】用原生 videoeditor-service 运行时把结构化编辑操作（add_video / add_image / add_text）直接落盘到真实草稿；要求目标草稿当前未在剪映编辑器中打开，完成后可选打开草稿并返回 preview 状态。 / Direct external-agent editing of a real draft via the native videoeditor-service runtime (NOT the built-in Studio Agent; no LLM/credits). Applies structured operations (add_video / add_image / add_text) to a draft that is currently closed in the editor, then optionally opens it and returns its preview state. Returns {projectId, draftDir, edit, opened, preview}.',
     inputSchema: {
       type: 'object',
       properties: {
         projectId: PROJECT_ID_SCHEMA,
-        prompt: PROMPT_SCHEMA,
-        channel: CHANNEL_SCHEMA,
-        confirmSwitch: CONFIRM_SWITCH_SCHEMA,
-        attachmentPaths: ATTACHMENT_PATHS_SCHEMA,
-        timeoutMs: s('等待编辑任务完成的超时毫秒（可选，默认 1800000 = 30 分钟）。 / Edit task polling timeout in milliseconds (optional, default 1800000).', { type: 'integer', minimum: 1 }),
-        pollMs: POLL_MS_SCHEMA,
+        operations: OPERATIONS_SCHEMA,
+        openAfter: OPEN_AFTER_SCHEMA,
       },
-      required: ['projectId', 'prompt'],
+      required: ['projectId', 'operations'],
       additionalProperties: false,
     },
-    async handler(args, client) {
+    async handler(args, client, context = {}) {
       assertArgsObject(args);
-      rejectUnknownArguments(args, ['projectId', 'prompt', 'channel', 'confirmSwitch', 'attachmentPaths', 'timeoutMs', 'pollMs']);
+      rejectUnknownArguments(args, ['projectId', 'operations', 'openAfter']);
       const projectId = requireString(args, 'projectId');
-      const prompt = requireString(args, 'prompt');
-      const channel = readChannel(args);
-      const confirmSwitch = optionalBoolean(args, 'confirmSwitch') ?? false;
-      const attachmentPaths = optionalStringArray(args, 'attachmentPaths');
-      const timeoutMs = optionalInteger(args, 'timeoutMs');
-      const pollMs = optionalInteger(args, 'pollMs');
-      const opened = await client.openDraft({ projectId, confirmSwitch });
-      const submitted = await client.submitEditTask({ projectId, prompt, channel, attachmentPaths });
-      const task = await client.waitForEditTask({ taskId: submitted.taskId, timeoutMs, pollMs });
-      return { opened, submitted, task };
+      const operations = normalizeOperationsArgument(args.operations);
+      const openAfter = optionalBoolean(args, 'openAfter');
+      try {
+        return await runDirectEditTask({
+          projectId, operations, openAfter: openAfter !== false, bridge: client,
+          runtimeFactory: context.runtimeFactory, runtimeOptions: context.runtimeOptions,
+          draftsRoot: context.workflowOptions?.draftsRoot,
+        });
+      } catch (error) {
+        throw mapToolArgumentError(error);
+      }
     },
   },
   {
@@ -248,51 +313,35 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'jianying_run_create_edit_and_export',
-    description: '一站式：新建草稿 → 打开草稿 → 提交并轮询 Studio 编辑任务 → 校验 preview.durationUs > 0 → 导出 MP4 并轮询完成。 / One-call pipeline: create a new draft, open it, run a native Studio edit task to completion, verify a non-empty timeline (preview.durationUs > 0), then export MP4 and poll export_status until completion. Returns {created, projectId, opened, submitted, task, preview, export:{started,result}, elapsedMs}. Requires macOS and a running JianYing Pro app.',
+    description: '【外部 Agent 一站式；不调用剪映内置 Studio Agent，不消耗 Agent 积分/模型】新建草稿 → 原生 videoeditor-service 运行时直接应用结构化编辑操作并落盘 → 在剪映中打开 → 校验 preview.durationUs > 0 → 导出 MP4 并轮询完成。 / One-call external-agent pipeline: create a new draft, apply structured operations (add_video / add_image / add_text) directly via the native videoeditor-service runtime (no built-in agent/credits), open it in JianYing, verify a non-empty timeline, then export MP4 and wait for completion. Returns {created, projectId, draftDir, edit, opened, preview, export, elapsedMs}.',
     inputSchema: {
       type: 'object',
       properties: {
         name: s('新草稿名称（非空字符串）。 / Name of the new draft (non-empty string).', { type: 'string', minLength: 1 }),
         draftId: s('可选：调用方提供的草稿 ID（建议 UUID）；省略时自动生成。 / Optional caller-supplied draft ID (UUID recommended); generated when omitted.', { type: 'string', minLength: 1 }),
-        prompt: PROMPT_SCHEMA,
-        channel: CHANNEL_SCHEMA,
-        confirmSwitch: CONFIRM_SWITCH_SCHEMA,
-        attachmentPaths: ATTACHMENT_PATHS_SCHEMA,
+        operations: OPERATIONS_SCHEMA,
         directory: DIRECTORY_SCHEMA,
         ...EXPORT_COMMON_PROPERTIES,
-        editTimeoutMs: s('等待编辑任务完成的超时毫秒（可选，默认 1800000）。 / Edit task polling timeout in milliseconds (optional, default 1800000).', { type: 'integer', minimum: 1 }),
-        exportTimeoutMs: s('等待导出完成的超时毫秒（可选，默认 600000）。 / Export polling timeout in milliseconds (optional, default 600000).', { type: 'integer', minimum: 1 }),
-        pollMs: POLL_MS_SCHEMA,
       },
-      required: ['name', 'prompt', 'directory'],
+      required: ['name', 'operations', 'directory'],
       additionalProperties: false,
     },
-    async handler(args, client) {
+    async handler(args, client, context = {}) {
       assertArgsObject(args);
-      rejectUnknownArguments(args, ['name', 'draftId', 'prompt', 'channel', 'confirmSwitch', 'attachmentPaths', 'directory', 'title', 'resolution', 'format', 'frameRate', 'outputs', 'editTimeoutMs', 'exportTimeoutMs', 'pollMs']);
+      rejectUnknownArguments(args, ['name', 'draftId', 'operations', 'directory', 'title', 'resolution', 'format', 'frameRate', 'outputs']);
       const name = requireString(args, 'name');
       const draftId = optionalString(args, 'draftId');
-      const prompt = requireString(args, 'prompt');
-      const channel = readChannel(args);
-      const confirmSwitch = optionalBoolean(args, 'confirmSwitch') ?? false;
-      const attachmentPaths = optionalStringArray(args, 'attachmentPaths');
+      const operations = normalizeOperationsArgument(args.operations);
       const exportOptions = readExportOptions(args);
-      const editTimeoutMs = optionalInteger(args, 'editTimeoutMs');
-      const exportTimeoutMs = optionalInteger(args, 'exportTimeoutMs');
-      const pollMs = optionalInteger(args, 'pollMs');
-      return client.runCreateEditAndExport({
-        name,
-        draftId,
-        prompt,
-        channel,
-        confirmSwitch,
-        attachmentPaths,
-        exportOptions,
-        editTimeoutMs,
-        editPollMs: pollMs,
-        exportTimeoutMs,
-        exportPollMs: pollMs,
-      });
+      try {
+        return await runDirectCreateEditAndExport({
+          name, draftId, operations, exportOptions, bridge: client,
+          runtimeFactory: context.runtimeFactory, runtimeOptions: context.runtimeOptions,
+          draftsRoot: context.workflowOptions?.draftsRoot,
+        });
+      } catch (error) {
+        throw mapToolArgumentError(error);
+      }
     },
   },
 ];
@@ -327,7 +376,7 @@ function isPlainObject(value) {
  * Returns null for notifications (no response must be written).
  * `client` is injectable for tests; defaults to a real NativeBridgeClient.
  */
-export function createMcpHandler({ client = new NativeBridgeClient(), version = SERVER_VERSION } = {}) {
+export function createMcpHandler({ client = new NativeBridgeClient(), version = SERVER_VERSION, runtimeFactory, runtimeOptions, workflowOptions = {} } = {}) {
   async function handleMessage(message) {
     if (Array.isArray(message)) {
       if (message.length === 0) return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
@@ -371,7 +420,7 @@ export function createMcpHandler({ client = new NativeBridgeClient(), version = 
         const tool = TOOL_DEFINITIONS.find((entry) => entry.name === params.name);
         if (!tool) return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${params.name}` } };
         try {
-          const output = await tool.handler(params.arguments ?? {}, client);
+          const output = await tool.handler(params.arguments ?? {}, client, { runtimeFactory, runtimeOptions, workflowOptions });
           return { jsonrpc: '2.0', id, result: toolSuccessResult(output) };
         } catch (error) {
           // Tool execution failures are MCP tool results, never process crashes.

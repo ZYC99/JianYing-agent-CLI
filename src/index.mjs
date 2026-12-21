@@ -13,4 +13,23 @@ export {
   MISSING_MAIN_TRACK_ERR_CODE,
 } from './blueprint-kit.mjs';
 export { NativeBridgeClient } from './native-bridge.mjs';
+export {
+  DraftRuntimeClient,
+  VideoEditorGateway,
+  initBlueprintWorkspace,
+  buildOverlayImageXml,
+  buildAbsoluteTextXml,
+} from './draft-runtime.mjs';
+export {
+  editDraftDirect,
+  runDirectEditTask,
+  runDirectEditAndExport,
+  runDirectCreateEditAndExport,
+  validateOperations,
+  normalizeExportOptions,
+  resolveDraftDirectory,
+  defaultDraftsRoot,
+  DEFAULT_DRAFTS_ROOT,
+  MAX_OPERATIONS,
+} from './external-workflow.mjs';
 export { BlueprintKitError } from './errors.mjs';
